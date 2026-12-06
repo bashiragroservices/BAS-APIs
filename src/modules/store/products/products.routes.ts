@@ -1,0 +1,55 @@
+import { Router } from 'express';
+import { requireAuth } from '../../../core/auth/auth.middleware.js';
+import { optionalIdempotency } from '../../../core/middleware/idempotency.js';
+import { validateBody, validateParams, validateQuery } from '../../../core/middleware/validate.js';
+import { paginationQuerySchema } from '../../../shared/pagination/pagination.js';
+import { ProductsController } from './products.controller.js';
+import {
+  adjustStockSchema,
+  createProductSchema,
+  productCodeParamSchema,
+  updateProductSchema,
+} from './products.schema.js';
+import { defaultProductsService, type ProductsService } from './products.service.js';
+
+export function createStoreStockRouter(
+  service: ProductsService = defaultProductsService,
+): Router {
+  const router = Router();
+  const controller = new ProductsController(service);
+
+  router.use(requireAuth);
+
+  router.get('/products', validateQuery(paginationQuerySchema), controller.listProducts);
+  router.post(
+    '/products',
+    optionalIdempotency,
+    validateBody(createProductSchema),
+    controller.createProduct,
+  );
+  router.put('/products', validateBody(updateProductSchema), controller.updateProduct);
+  router.get('/products/:code', validateParams(productCodeParamSchema), controller.getProduct);
+  router.get(
+    '/products/:code/movements',
+    validateParams(productCodeParamSchema),
+    validateQuery(paginationQuerySchema),
+    controller.listProductMovements,
+  );
+  router.post(
+    '/products/:code/adjust',
+    optionalIdempotency,
+    validateParams(productCodeParamSchema),
+    validateBody(adjustStockSchema),
+    controller.adjustStock,
+  );
+  router.patch(
+    '/products/:code/toggle-status',
+    validateParams(productCodeParamSchema),
+    controller.toggleStatus,
+  );
+  router.get('/movements', validateQuery(paginationQuerySchema), controller.listAllMovements);
+
+  return router;
+}
+
+export const storeStockRouter = createStoreStockRouter();
