@@ -1,7 +1,6 @@
 import cookieParser from 'cookie-parser';
 import cors from 'cors';
 import express, { type Express } from 'express';
-import { default as helmet } from 'helmet';
 import { env } from './config/env.js';
 import { ForbiddenError } from './core/errors/AppError.js';
 import { errorHandler } from './core/middleware/errorHandler.js';
@@ -10,7 +9,15 @@ import { apiRateLimiter } from './core/middleware/rateLimit.js';
 import { httpLogger } from './core/utils/logger.js';
 import { healthRouter } from './routes/health.routes.js';
 import { apiV1Router } from './routes/index.js';
+import { createRequire } from 'node:module';
+import type { RequestHandler } from 'express';
+import type { HelmetOptions } from 'helmet';
 
+const require = createRequire(import.meta.url);
+
+const helmet = require('helmet') as (
+  options?: HelmetOptions
+) => RequestHandler;
 export function createApp(): Express {
   const app = express();
 
