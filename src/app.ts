@@ -1,7 +1,7 @@
 import cookieParser from 'cookie-parser';
 import cors from 'cors';
 import express, { type Express } from 'express';
-import helmet from 'helmet';
+import { default as helmet } from 'helmet';
 import { env } from './config/env.js';
 import { ForbiddenError } from './core/errors/AppError.js';
 import { errorHandler } from './core/middleware/errorHandler.js';
