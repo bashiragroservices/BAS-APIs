@@ -11,6 +11,8 @@ import {
   compareDecimal,
   convertKgToMann,
   parseDecimal,
+  reconcileWeightedAverageCostAfterEdit,
+  revertWeightedAverageCost,
   subMoney,
   sumMoney,
   toDbMann,
@@ -138,13 +140,308 @@ export class AaratPurchasesService {
       if (!existing) {
         throw new NotFoundError('Aarat purchase not found.');
       }
-      if (existing.status !== 'Draft') {
+      if (existing.status === 'Reversed') {
         throw new ConflictError(
-          `Aarat purchase ${existing.purchaseNo} is ${existing.status} and cannot be edited. Reverse and create a replacement entry instead.`,
+          `Aarat purchase ${existing.purchaseNo} is Reversed and cannot be edited.`,
         );
+      }
+      if (existing.status === 'Posted') {
+        return this.editPostedAaratPurchase(tx, txRepo, existing, input, actor);
       }
       return this.persistAndMaybePost(tx, txRepo, existing.id, existing.purchaseNo, input, actor);
     });
+  }
+
+  private async editPostedAaratPurchase(
+    tx: DbExecutor,
+    txPurchasesRepo: DrizzleAaratPurchasesRepository,
+    existing: StoredAaratPurchaseHeader,
+    input: SaveAaratPurchaseInput,
+    actor: { userId: string; userName: string },
+  ): Promise<AaratPurchaseDto> {
+    if (input.status === 'Draft') {
+      throw new ConflictError(
+        `Posted Aarat purchase ${existing.purchaseNo} cannot be changed back to Draft. Reverse or delete it instead.`,
+      );
+    }
+
+    const grossWt = parseDecimal(input.grossWeightKg, 'grossWeightKg');
+    const bardanaWt = parseDecimal(input.bardanaKg, 'bardanaKg');
+    if (bardanaWt.gte(grossWt)) {
+      throw new ValidationError('Bardana deduction weight must be strictly less than gross weight.');
+    }
+
+    const netWtDec = grossWt.minus(bardanaWt);
+    const netWtStr = toDbWeight(netWtDec);
+    const grossWtStr = toDbWeight(grossWt);
+    const bardanaWtStr = toDbWeight(bardanaWt);
+    const rateStr = toDbMoney(input.ratePer40Kg, 'ratePer40Kg');
+
+    const grossAmountDec = calculateAaratGrossAmount(netWtDec, rateStr);
+    const grossAmountStr = toDbMoney(grossAmountDec);
+
+    const deductionData: SaveAaratDeductionData[] = input.deductions.map((d) => ({
+      type: d.type,
+      description: d.description,
+      amount: toDbMoney(d.amount, `deduction:${d.type}`),
+    }));
+    const totalDeductionsDec = sumMoney(deductionData.map((d) => d.amount));
+    const totalDeductionsStr = toDbMoney(totalDeductionsDec);
+
+    const netPayableDec = subMoney(grossAmountDec, totalDeductionsDec);
+    if (netPayableDec.lt(0)) {
+      throw new ValidationError(
+        `Total deductions (PKR ${totalDeductionsStr}) cannot exceed gross commodity value (PKR ${grossAmountStr}).`,
+      );
+    }
+    const netPayableStr = toDbMoney(netPayableDec);
+
+    if (netPayableDec.lt(parseDecimal(existing.paidAmount))) {
+      throw new ConflictError(
+        `Net payable (PKR ${netPayableStr}) cannot be less than already paid amount (PKR ${existing.paidAmount}).`,
+      );
+    }
+
+    const txFarmersRepo = new DrizzleFarmersRepository(tx);
+    const txCommoditiesRepo = new DrizzleCommoditiesRepository(tx);
+
+    const farmerLookup = await txFarmersRepo.findByCodeOrName(input.farmerCode);
+    if (!farmerLookup) {
+      throw new NotFoundError(`Farmer "${input.farmerCode}" not found.`);
+    }
+    const newFarmer = await txFarmersRepo.findByIdForUpdate(farmerLookup.id);
+    if (!newFarmer) {
+      throw new NotFoundError('Farmer not found.');
+    }
+    if (newFarmer.status !== 'Active') {
+      throw new ConflictError(`Farmer ${newFarmer.code} is Inactive.`);
+    }
+
+    const farmerChanged = newFarmer.id !== existing.farmerId;
+    if (farmerChanged && parseDecimal(existing.paidAmount).gt(0)) {
+      throw new ConflictError(
+        `Cannot change farmer on ${existing.purchaseNo} because payments (PKR ${existing.paidAmount}) are already recorded.`,
+      );
+    }
+
+    const newCommodity = await txCommoditiesRepo.findByCodeForUpdate(input.commodityCode);
+    if (!newCommodity) {
+      throw new NotFoundError(`Commodity "${input.commodityCode}" not found.`);
+    }
+    if (newCommodity.status !== 'Active') {
+      throw new ConflictError(`Commodity ${newCommodity.code} is Inactive.`);
+    }
+
+    const commodityChanged = newCommodity.id !== existing.commodityId;
+    const oldCommodity = commodityChanged
+      ? await txCommoditiesRepo.findByIdForUpdate(existing.commodityId)
+      : newCommodity;
+    if (!oldCommodity) {
+      throw new NotFoundError('Original commodity not found.');
+    }
+
+    const oldMann = convertKgToMann(existing.netWeightKg, existing.kgPerMann);
+    const oldMannRate = oldMann.gt(0) ? parseDecimal(existing.grossAmount).div(oldMann) : parseDecimal(0);
+    const newMann = convertKgToMann(netWtDec, newCommodity.kgPerMann);
+    const newMannRate = newMann.gt(0) ? grossAmountDec.div(newMann) : parseDecimal(0);
+
+    if (commodityChanged) {
+      if (parseDecimal(oldCommodity.availMann).lt(oldMann)) {
+        throw new ConflictError(
+          `Cannot change commodity on ${existing.purchaseNo}: stock for ${oldCommodity.code} has already been sold or adjusted.`,
+        );
+      }
+    } else {
+      const nextSameAvail = parseDecimal(oldCommodity.availMann).minus(oldMann).plus(newMann);
+      if (nextSameAvail.lt(0)) {
+        throw new ConflictError(
+          `Cannot edit ${existing.purchaseNo}: resulting stock for ${oldCommodity.code} would drop below zero.`,
+        );
+      }
+    }
+
+    const oldFarmer = farmerChanged
+      ? await txFarmersRepo.findByIdForUpdate(existing.farmerId)
+      : newFarmer;
+    if (!oldFarmer) {
+      throw new NotFoundError('Original farmer not found.');
+    }
+
+    const deltaPayable = netPayableDec.minus(parseDecimal(existing.netPayable));
+    if (farmerChanged) {
+      if (compareDecimal(existing.netPayable, oldFarmer.currentPayable) > 0) {
+        throw new ConflictError(
+          `Cannot reassign farmer on ${existing.purchaseNo}: original farmer payable balance is lower than the bill amount.`,
+        );
+      }
+    } else if (!deltaPayable.isZero()) {
+      const candidatePayable = addMoney(oldFarmer.currentPayable, deltaPayable);
+      if (candidatePayable.lt(0)) {
+        throw new ConflictError(
+          `Cannot edit ${existing.purchaseNo}: resulting farmer payable balance cannot be negative.`,
+        );
+      }
+    }
+
+    const purchaseDate = resolveDocumentIsoDate(input.isoDate, input.date);
+    const commodityDisplayName = `${newCommodity.name} — ${newCommodity.variety}`;
+
+    // Reconcile commodity stock & weighted average Mann cost
+    if (commodityChanged) {
+      const nextOldAvail = toDbMann(parseDecimal(oldCommodity.availMann).minus(oldMann));
+      const nextOldAvg = toDbMoney(
+        revertWeightedAverageCost(oldCommodity.availMann, oldCommodity.avgRatePerMann, oldMann, oldMannRate),
+      );
+      await txCommoditiesRepo.updateStockAndAvgRate(oldCommodity.id, nextOldAvail, nextOldAvg);
+
+      const oldMovNo = await nextDocumentSequence(tx, 'CMOV', { padLength: 4 });
+      await txCommoditiesRepo.createMovement({
+        movementNo: oldMovNo,
+        commodityId: oldCommodity.id,
+        commodityCode: oldCommodity.code,
+        movementDate: purchaseDate,
+        referenceNo: existing.purchaseNo,
+        type: 'Reversal',
+        partyOrDescription: `Commodity changed on ${existing.purchaseNo} -> ${newCommodity.code}`,
+        qtyChangeMann: toDbMann(oldMann.neg()),
+        balanceAfterMann: nextOldAvail,
+        createdByUserId: actor.userId,
+      });
+
+      const nextNewAvail = toDbMann(parseDecimal(newCommodity.availMann).plus(newMann));
+      const nextNewAvg = toDbMoney(
+        calculateWeightedAverageCost(newCommodity.availMann, newCommodity.avgRatePerMann, newMann, newMannRate),
+      );
+      await txCommoditiesRepo.updateStockAndAvgRate(newCommodity.id, nextNewAvail, nextNewAvg);
+
+      const newMovNo = await nextDocumentSequence(tx, 'CMOV', { padLength: 4 });
+      await txCommoditiesRepo.createMovement({
+        movementNo: newMovNo,
+        commodityId: newCommodity.id,
+        commodityCode: newCommodity.code,
+        movementDate: purchaseDate,
+        referenceNo: existing.purchaseNo,
+        type: 'Aarat Purchase',
+        partyOrDescription: `${newFarmer.name} (${netWtStr} kg net)`,
+        qtyChangeMann: toDbMann(newMann),
+        balanceAfterMann: nextNewAvail,
+        createdByUserId: actor.userId,
+      });
+    } else {
+      const nextAvail = toDbMann(parseDecimal(oldCommodity.availMann).minus(oldMann).plus(newMann));
+      const nextAvg = toDbMoney(
+        reconcileWeightedAverageCostAfterEdit(
+          oldCommodity.availMann,
+          oldCommodity.avgRatePerMann,
+          oldMann,
+          oldMannRate,
+          newMann,
+          newMannRate,
+        ),
+      );
+      await txCommoditiesRepo.updateStockAndAvgRate(oldCommodity.id, nextAvail, nextAvg);
+
+      const mannDiff = newMann.minus(oldMann);
+      if (!mannDiff.isZero()) {
+        const movNo = await nextDocumentSequence(tx, 'CMOV', { padLength: 4 });
+        await txCommoditiesRepo.createMovement({
+          movementNo: movNo,
+          commodityId: oldCommodity.id,
+          commodityCode: oldCommodity.code,
+          movementDate: purchaseDate,
+          referenceNo: existing.purchaseNo,
+          type: 'Adjustment',
+          partyOrDescription: `Purchase edited — ${newFarmer.name} (${netWtStr} kg net)`,
+          qtyChangeMann: toDbMann(mannDiff),
+          balanceAfterMann: nextAvail,
+          createdByUserId: actor.userId,
+        });
+      }
+    }
+
+    const saved = await txPurchasesRepo.replaceDraftHeaderAndDeductions(
+      existing.id,
+      {
+        purchaseDate,
+        farmerId: newFarmer.id,
+        farmerCode: newFarmer.code,
+        farmerName: newFarmer.name,
+        village: newFarmer.village,
+        phone: newFarmer.phone,
+        commodityId: newCommodity.id,
+        commodityCode: newCommodity.code,
+        commodityName: commodityDisplayName,
+        grossWeightKg: grossWtStr,
+        bardanaKg: bardanaWtStr,
+        netWeightKg: netWtStr,
+        kgPerMann: newCommodity.kgPerMann,
+        ratePer40Kg: rateStr,
+        grossAmount: grossAmountStr,
+        totalDeductions: totalDeductionsStr,
+        netPayable: netPayableStr,
+        paidAmount: existing.paidAmount,
+        status: 'Posted',
+        vehicleRef: input.vehicleRef ?? null,
+        lotRef: input.lotRef ?? null,
+        notes: input.notes ?? null,
+        postedAt: existing.postedAt ?? new Date(),
+      },
+      deductionData,
+    );
+
+    const txTime = new Date(`${purchaseDate}T12:00:00Z`);
+    if (farmerChanged) {
+      const nextOldBal = toDbMoney(subMoney(oldFarmer.currentPayable, existing.netPayable));
+      await txFarmersRepo.createKhataEntry({
+        farmerId: oldFarmer.id,
+        entryDate: purchaseDate,
+        referenceNo: existing.purchaseNo,
+        entryType: 'Reversal',
+        description: `Purchase ${existing.purchaseNo} reassigned to ${newFarmer.name}`,
+        deductions: '0.00',
+        debit: existing.netPayable,
+        credit: '0.00',
+        runningBalance: nextOldBal,
+        method: null,
+        recordedByName: actor.userName,
+      });
+      await txFarmersRepo.updatePayableAndLastPurchase(oldFarmer.id, nextOldBal, txTime);
+
+      const nextNewBal = toDbMoney(addMoney(newFarmer.currentPayable, netPayableStr));
+      await txFarmersRepo.createKhataEntry({
+        farmerId: newFarmer.id,
+        entryDate: purchaseDate,
+        referenceNo: existing.purchaseNo,
+        entryType: 'Purchase',
+        description: `Aarat purchase ${existing.purchaseNo} — ${newCommodity.name} (${netWtStr} kg)`,
+        deductions: totalDeductionsStr,
+        debit: '0.00',
+        credit: netPayableStr,
+        runningBalance: nextNewBal,
+        method: null,
+        recordedByName: actor.userName,
+      });
+      await txFarmersRepo.updatePayableAndLastPurchase(newFarmer.id, nextNewBal, txTime);
+    } else if (!deltaPayable.isZero()) {
+      const nextBal = toDbMoney(addMoney(oldFarmer.currentPayable, deltaPayable));
+      await txFarmersRepo.createKhataEntry({
+        farmerId: oldFarmer.id,
+        entryDate: purchaseDate,
+        referenceNo: existing.purchaseNo,
+        entryType: 'Adjustment',
+        description: `Edited Aarat purchase ${existing.purchaseNo} (net payable ${existing.netPayable} -> ${netPayableStr})`,
+        deductions: '0.00',
+        debit: deltaPayable.lt(0) ? toDbMoney(deltaPayable.abs()) : '0.00',
+        credit: deltaPayable.gt(0) ? toDbMoney(deltaPayable) : '0.00',
+        runningBalance: nextBal,
+        method: null,
+        recordedByName: actor.userName,
+      });
+      await txFarmersRepo.updatePayableAndLastPurchase(oldFarmer.id, nextBal, txTime);
+    }
+
+    const payments = await txPurchasesRepo.listPaymentsByPurchaseId(saved.header.id);
+    return toAaratPurchaseDto(saved.header, saved.deductions, payments);
   }
 
   private async persistAndMaybePost(
@@ -564,6 +861,93 @@ export class AaratPurchasesService {
         txRepo.listPaymentsByPurchaseId(header.id),
       ]);
       return toAaratPurchaseDto(reversedHeader, deductions, payments);
+    });
+  }
+
+  async deleteAaratPurchase(
+    idOrNo: string,
+    actor: { userId: string; userName: string },
+  ): Promise<{ deletedId: string }> {
+    return this.repo.withTransaction(async (tx, txRepo) => {
+      const header = await txRepo.findByIdOrNoForUpdate(idOrNo);
+      if (!header) {
+        throw new NotFoundError('Aarat purchase not found.');
+      }
+
+      if (header.status === 'Draft') {
+        await txRepo.deleteById(header.id);
+        return { deletedId: header.purchaseNo };
+      }
+
+      const txFarmersRepo = new DrizzleFarmersRepository(tx);
+      const txCommoditiesRepo = new DrizzleCommoditiesRepository(tx);
+
+      const farmer = await txFarmersRepo.findByIdForUpdate(header.farmerId);
+      if (!farmer) {
+        throw new NotFoundError('Farmer not found.');
+      }
+      const commodity = await txCommoditiesRepo.findByIdForUpdate(header.commodityId);
+      if (!commodity) {
+        throw new NotFoundError('Commodity not found.');
+      }
+
+      if (header.status === 'Posted') {
+        const addedMann = convertKgToMann(header.netWeightKg, header.kgPerMann);
+        if (parseDecimal(commodity.availMann).lt(addedMann)) {
+          throw new ConflictError(
+            `Cannot delete ${header.purchaseNo}: commodity stock for ${commodity.code} has already been sold or adjusted.`,
+          );
+        }
+
+        const unpaid = subMoney(header.netPayable, header.paidAmount);
+        if (compareDecimal(unpaid, farmer.currentPayable) > 0) {
+          throw new ConflictError(
+            `Cannot delete ${header.purchaseNo}: farmer payable balance is lower than unpaid bill amount.`,
+          );
+        }
+
+        const nextAvailMann = toDbMann(parseDecimal(commodity.availMann).minus(addedMann));
+        const removedRate = addedMann.gt(0) ? parseDecimal(header.grossAmount).div(addedMann) : parseDecimal(0);
+        const nextAvgRate = toDbMoney(
+          revertWeightedAverageCost(commodity.availMann, commodity.avgRatePerMann, addedMann, removedRate),
+        );
+        await txCommoditiesRepo.updateStockAndAvgRate(commodity.id, nextAvailMann, nextAvgRate);
+
+        const nextPayable = toDbMoney(subMoney(farmer.currentPayable, unpaid));
+        await txFarmersRepo.updatePayableAndLastPurchase(farmer.id, nextPayable, new Date());
+      }
+
+      const deletedPayRefs = await txFarmersRepo.deletePaymentsByPurchaseId(header.id);
+      const removedMovements = await txCommoditiesRepo.tryDeleteMovementsByReference(
+        [commodity.id],
+        header.purchaseNo,
+      );
+      if (!removedMovements && header.status === 'Posted') {
+        const refreshedCmd = await txCommoditiesRepo.findByIdForUpdate(commodity.id);
+        const addedMann = convertKgToMann(header.netWeightKg, header.kgPerMann);
+        const movNo = await nextDocumentSequence(tx, 'CMOV', { padLength: 4 });
+        await txCommoditiesRepo.createMovement({
+          movementNo: movNo,
+          commodityId: commodity.id,
+          commodityCode: commodity.code,
+          movementDate: toIsoDate(new Date()),
+          referenceNo: header.purchaseNo,
+          type: 'Reversal',
+          partyOrDescription: `Deleted Aarat purchase ${header.purchaseNo}`,
+          qtyChangeMann: toDbMann(addedMann.neg()),
+          balanceAfterMann: refreshedCmd?.availMann ?? '0.0000',
+          createdByUserId: actor.userId,
+        });
+      }
+
+      await txFarmersRepo.deleteKhataEntriesForDocument(
+        farmer.id,
+        header.purchaseNo,
+        deletedPayRefs,
+      );
+      await txRepo.deleteById(header.id);
+
+      return { deletedId: header.purchaseNo };
     });
   }
 }

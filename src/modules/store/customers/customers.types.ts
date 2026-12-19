@@ -63,7 +63,7 @@ export interface UpdateCustomerRecordInput {
 
 export interface CreateCustomerPaymentRecord {
   paymentNo: string;
-  customerId: string;
+  customerId: string | null;
   saleId: string | null;
   paymentDate: string;
   amount: string;
@@ -78,7 +78,7 @@ export interface CreateCustomerKhataRecord {
   customerId: string;
   entryDate: string;
   referenceNo: string;
-  entryType: 'Opening' | 'Sale' | 'Payment' | 'Reversal';
+  entryType: 'Opening' | 'Sale' | 'Payment' | 'Reversal' | 'Adjustment';
   description: string;
   debit: string;
   credit: string;

@@ -1,5 +1,6 @@
 import { sql } from 'drizzle-orm';
 import {
+  boolean,
   check,
   date,
   index,
@@ -188,12 +189,11 @@ export const aaratSales = pgTable(
     id: uuid('id').defaultRandom().primaryKey(),
     saleNo: varchar('sale_no', { length: 32 }).notNull().unique(),
     saleDate: date('sale_date').notNull(),
-    customerId: uuid('customer_id')
-      .notNull()
-      .references(() => customers.id, { onDelete: 'restrict' }),
+    isWalkIn: boolean('is_walk_in').notNull().default(false),
+    customerId: uuid('customer_id').references(() => customers.id, { onDelete: 'restrict' }),
     customerCode: varchar('customer_code', { length: 24 }).notNull(),
     customerName: varchar('customer_name', { length: 140 }).notNull(),
-    customerPhone: varchar('customer_phone', { length: 30 }).notNull(),
+    customerPhone: varchar('customer_phone', { length: 30 }).notNull().default(''),
     commodityId: uuid('commodity_id')
       .notNull()
       .references(() => aaratCommodities.id, { onDelete: 'restrict' }),
@@ -204,7 +204,11 @@ export const aaratSales = pgTable(
     qtyInMann: numeric('qty_in_mann', { precision: 14, scale: 4 }).notNull(),
     ratePerUnit: numeric('rate_per_unit', { precision: 14, scale: 2 }).notNull(),
     discount: numeric('discount', { precision: 14, scale: 2 }).notNull().default('0.00'),
+    shippingFee: numeric('shipping_fee', { precision: 14, scale: 2 }).notNull().default('0.00'),
     totalAmount: numeric('total_amount', { precision: 14, scale: 2 }).notNull(),
+    advanceApplied: numeric('advance_applied', { precision: 14, scale: 2 })
+      .notNull()
+      .default('0.00'),
     receivedAmount: numeric('received_amount', { precision: 14, scale: 2 })
       .notNull()
       .default('0.00'),
@@ -223,7 +227,9 @@ export const aaratSales = pgTable(
   (table) => [
     check('aarat_sale_qty_pos', sql`${table.qty} > 0`),
     check('aarat_sale_unit_check', sql`${table.unit} IN ('Mann', 'kg')`),
+    check('aarat_sale_ship_non_neg', sql`${table.shippingFee} >= 0`),
     check('aarat_sale_total_non_neg', sql`${table.totalAmount} >= 0`),
+    check('aarat_sale_adv_non_neg', sql`${table.advanceApplied} >= 0`),
     check('aarat_sale_rec_non_neg', sql`${table.receivedAmount} >= 0`),
     check('aarat_sale_rec_lte_total', sql`${table.receivedAmount} <= ${table.totalAmount}`),
     check('aarat_sale_status_check', sql`${table.status} IN ('Draft', 'Posted', 'Reversed')`),
@@ -265,9 +271,7 @@ export const aaratCustomerPayments = pgTable(
   {
     id: uuid('id').defaultRandom().primaryKey(),
     paymentNo: varchar('payment_no', { length: 32 }).notNull().unique(),
-    customerId: uuid('customer_id')
-      .notNull()
-      .references(() => customers.id, { onDelete: 'restrict' }),
+    customerId: uuid('customer_id').references(() => customers.id, { onDelete: 'restrict' }),
     saleId: uuid('sale_id').references(() => aaratSales.id, { onDelete: 'restrict' }),
     paymentDate: date('payment_date').notNull(),
     amount: numeric('amount', { precision: 14, scale: 2 }).notNull(),

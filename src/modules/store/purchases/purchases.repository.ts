@@ -344,6 +344,10 @@ export class DrizzlePurchasesRepository {
     }
     return toHeader(row);
   }
+
+  async deleteById(purchaseId: string): Promise<void> {
+    await this.db.delete(storePurchases).where(eq(storePurchases.id, purchaseId));
+  }
 }
 
 export const defaultPurchasesRepository = new DrizzlePurchasesRepository();

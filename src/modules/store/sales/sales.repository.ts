@@ -12,14 +12,17 @@ import type { StoredSaleHeader, StoredSaleItem, StoredSalePayment } from './sale
 export interface SaveSaleHeaderData {
   saleNo: string;
   saleDate: string;
-  customerId: string;
+  isWalkIn: boolean;
+  customerId: string | null;
   customerCode: string;
   customerName: string;
   customerPhone: string;
   itemsCount: number;
   subtotal: string;
   discount: string;
+  shippingFee: string;
   totalAmount: string;
+  advanceApplied: string;
   receivedAmount: string;
   status: DocumentLifecycleStatus;
   dispatchRef: string | null;
@@ -53,6 +56,7 @@ function toHeader(row: typeof storeSales.$inferSelect): StoredSaleHeader {
     id: row.id,
     saleNo: row.saleNo,
     saleDate: row.saleDate,
+    isWalkIn: row.isWalkIn,
     customerId: row.customerId,
     customerCode: row.customerCode,
     customerName: row.customerName,
@@ -60,7 +64,9 @@ function toHeader(row: typeof storeSales.$inferSelect): StoredSaleHeader {
     itemsCount: row.itemsCount,
     subtotal: row.subtotal,
     discount: row.discount,
+    shippingFee: row.shippingFee,
     totalAmount: row.totalAmount,
+    advanceApplied: row.advanceApplied,
     receivedAmount: row.receivedAmount,
     status: normalizeStatus(row.status),
     dispatchRef: row.dispatchRef,
@@ -327,6 +333,10 @@ export class DrizzleSalesRepository {
       throw new Error('Failed to reverse sale.');
     }
     return toHeader(row);
+  }
+
+  async deleteById(saleId: string): Promise<void> {
+    await this.db.delete(storeSales).where(eq(storeSales.id, saleId));
   }
 }
 

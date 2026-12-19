@@ -7,6 +7,7 @@ import {
   createSupplierSchema,
   makeSupplierPaymentSchema,
   supplierCodeParamSchema,
+  supplierPaymentIdParamSchema,
   supplierPaymentParamSchema,
   updateSupplierSchema,
 } from './suppliers.schema.js';
@@ -38,6 +39,18 @@ export function createSuppliersRouter(service: SuppliersService = defaultSupplie
     controller.makePayment,
   );
   router.get('/:code/ledger', validateParams(supplierPaymentParamSchema), controller.getLedger);
+  router.delete('/:code', validateParams(supplierPaymentParamSchema), controller.remove);
+  router.put(
+    '/:code/payments/:paymentNo',
+    validateParams(supplierPaymentIdParamSchema),
+    validateBody(makeSupplierPaymentSchema),
+    controller.updatePayment,
+  );
+  router.delete(
+    '/:code/payments/:paymentNo',
+    validateParams(supplierPaymentIdParamSchema),
+    controller.deletePayment,
+  );
 
   return router;
 }

@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  addMoney,
   calculateAaratGrossAmount,
   calculateWeightedAverageCost,
   convertKgToMann,
@@ -9,6 +10,7 @@ import {
   toDbMann,
   toDbMoney,
 } from '../../src/shared/money/money.js';
+import { computeStoreSaleSummary } from '../../src/modules/store/sales/sales.service.js';
 
 describe('Accounting & Mandi weight calculation invariants', () => {
   it('computes Aarat purchase weighbridge settlement without floating drift', () => {
@@ -38,5 +40,27 @@ describe('Accounting & Mandi weight calculation invariants', () => {
 
     const updatedAvg = calculateWeightedAverageCost('30', '4400.00', '20', '4700.00');
     expect(toDbMoney(updatedAvg)).toBe('4520.00');
+  });
+
+  it('computes Store sale total with shipping fee and signed advance credit balance invariants', () => {
+    const summary = computeStoreSaleSummary({
+      grossLines: ['10000.00', '5000.00'],
+      lineDiscounts: ['500.00', '0.00'],
+      clientDiscount: 1000, // 500 line + 500 overall
+      clientSubtotalHint: 15000,
+      shippingFee: 1200,
+    });
+
+    expect(summary.subtotalStr).toBe('15000.00');
+    expect(summary.discountStr).toBe('1000.00');
+    expect(summary.shippingFeeStr).toBe('1200.00');
+    expect(summary.totalAmountStr).toBe('15200.00'); // 15000 - 1000 + 1200
+
+    // Advance balance reconciliation:
+    // Customer deposited PKR 20,000 advance -> balance = -20,000.00
+    // Invoice 15,200 applies PKR 15,200 advance + PKR 0 cash -> closing advance = -4,800.00
+    const prevBal = '-20000.00';
+    const nextBal = toDbMoney(subMoney(addMoney(prevBal, summary.totalAmountStr), '0.00'));
+    expect(nextBal).toBe('-4800.00');
   });
 });

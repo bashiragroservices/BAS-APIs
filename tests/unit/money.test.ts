@@ -6,6 +6,8 @@ import {
   convertKgToMann,
   convertMannToKg,
   mulMoney,
+  reconcileWeightedAverageCostAfterEdit,
+  revertWeightedAverageCost,
   subMoney,
   sumMoney,
   toDbMann,
@@ -45,5 +47,29 @@ describe('Financial & decimal.js helpers', () => {
     expect(() => toDbMoney(Number.NaN)).toThrow();
     expect(() => toDbMoney(Number.POSITIVE_INFINITY)).toThrow();
     expect(() => toDbMoney('not-a-number')).toThrow();
+  });
+
+  it('reverts weighted average cost cleanly when a purchase is deleted or reversed', () => {
+    // Reverse of earlier 100@5000 + 50@5600 = 150@5200 -> removing 50@5600 returns 5000.00
+    expect(toDbMoney(revertWeightedAverageCost('150', '5200', '50', '5600'))).toBe('5000.00');
+    // Removing entire stock falls back safely to current avg
+    expect(toDbMoney(revertWeightedAverageCost('50', '5200', '50', '5600'))).toBe('5200.00');
+  });
+
+  it('reconciles weighted average cost cleanly after editing a posted purchase', () => {
+    // 150@5200 had 50@5600 edited to 50@5900 -> (100*5000 + 50*5900) / 150 = 5300.00
+    expect(
+      toDbMoney(reconcileWeightedAverageCostAfterEdit('150', '5200', '50', '5600', '50', '5900')),
+    ).toBe('5300.00');
+
+    // Removing a line item (newQty = 0) restores pre-edit average 5000.00
+    expect(
+      toDbMoney(reconcileWeightedAverageCostAfterEdit('150', '5200', '50', '5600', '0', '0')),
+    ).toBe('5000.00');
+
+    // Adding an item when prior stock had 0 of that batch adopts the new unit cost
+    expect(
+      toDbMoney(reconcileWeightedAverageCostAfterEdit('0', '4000', '0', '0', '25', '4800')),
+    ).toBe('4800.00');
   });
 });

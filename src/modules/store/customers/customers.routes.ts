@@ -7,7 +7,9 @@ import {
   createCustomerSchema,
   customerCodeParamSchema,
   customerLedgerQuerySchema,
+  customerPaymentIdParamSchema,
   receiveCustomerPaymentSchema,
+  updateCustomerPaymentSchema,
   updateCustomerSchema,
 } from './customers.schema.js';
 import { defaultCustomersService, type CustomersService } from './customers.service.js';
@@ -44,6 +46,18 @@ export function createCustomersRouter(
     validateParams(customerCodeParamSchema),
     validateQuery(customerLedgerQuerySchema),
     controller.getLedger,
+  );
+  router.delete('/:code', validateParams(customerCodeParamSchema), controller.remove);
+  router.put(
+    '/:code/payments/:paymentNo',
+    validateParams(customerPaymentIdParamSchema),
+    validateBody(updateCustomerPaymentSchema),
+    controller.updatePayment,
+  );
+  router.delete(
+    '/:code/payments/:paymentNo',
+    validateParams(customerPaymentIdParamSchema),
+    controller.deletePayment,
   );
 
   return router;

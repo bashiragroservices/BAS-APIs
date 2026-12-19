@@ -44,6 +44,7 @@ export function createAaratSalesRouter(
     validateBody(reverseAaratSaleSchema),
     controller.reverse,
   );
+  router.delete('/:id', validateParams(aaratSaleIdParamSchema), controller.remove);
 
   return router;
 }

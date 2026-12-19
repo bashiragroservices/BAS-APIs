@@ -1,7 +1,12 @@
-import { desc, eq, ilike, inArray, or, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, ilike, inArray, or, sql } from 'drizzle-orm';
 import { getDb, withTransaction, type DbExecutor } from '../../../core/database/db.js';
-import { storeProducts, storeStockMovements } from '../../../core/database/schema/index.js';
-import { toQtyNumber } from '../../../shared/money/money.js';
+import {
+  storeProducts,
+  storePurchaseItems,
+  storeSaleItems,
+  storeStockMovements,
+} from '../../../core/database/schema/index.js';
+import { parseDecimal, toDbQty, toQtyNumber } from '../../../shared/money/money.js';
 import { formatDisplayDate } from '../../../shared/types/common.js';
 import type {
   CreateProductRecordInput,
@@ -30,6 +35,19 @@ export interface ProductsRepository {
   toggleStatus(id: string, nextStatus: 'Active' | 'Inactive'): Promise<StoredProduct>;
   listMovements(options?: { productCode?: string | undefined; limit?: number; offset?: number }): Promise<StockMovementDto[]>;
   createMovement(input: CreateStockMovementInput): Promise<void>;
+  hasTransactionReferences(productId: string): Promise<boolean>;
+  deleteProductAndOpeningMovements(productId: string): Promise<void>;
+  findMovementByNoForProduct(
+    productId: string,
+    movementNo: string,
+  ): Promise<typeof storeStockMovements.$inferSelect | null>;
+  updateAdjustmentMovement(
+    movementId: string,
+    productId: string,
+    qtyOut: string,
+    partyOrDescription: string,
+  ): Promise<void>;
+  deleteAdjustmentMovement(movementId: string, productId: string): Promise<void>;
 }
 
 const VALID_CATEGORIES = new Set<ProductCategory>([
@@ -289,6 +307,124 @@ export class DrizzleProductsRepository implements ProductsRepository {
       balanceAfter: input.balanceAfter,
       createdByUserId: input.createdByUserId,
     });
+  }
+
+  async tryDeleteMovementsByReference(productIds: string[], referenceNo: string): Promise<boolean> {
+    if (productIds.length === 0) return true;
+    for (const productId of productIds) {
+      const rows = await this.db
+        .select()
+        .from(storeStockMovements)
+        .where(eq(storeStockMovements.productId, productId))
+        .orderBy(asc(storeStockMovements.createdAt), asc(storeStockMovements.id));
+
+      const remaining = rows.filter((r) => r.referenceNo !== referenceNo);
+      let running = parseDecimal(0);
+      for (const r of remaining) {
+        running = running.plus(parseDecimal(r.qtyIn)).minus(parseDecimal(r.qtyOut));
+        if (running.lt(0)) {
+          return false;
+        }
+      }
+    }
+
+    for (const productId of productIds) {
+      await this.db
+        .delete(storeStockMovements)
+        .where(
+          sql`${storeStockMovements.productId} = ${productId} AND ${storeStockMovements.referenceNo} = ${referenceNo}`,
+        );
+      await this.resequenceMovements(productId);
+    }
+    return true;
+  }
+
+  async resequenceMovements(productId: string): Promise<void> {
+    const rows = await this.db
+      .select()
+      .from(storeStockMovements)
+      .where(eq(storeStockMovements.productId, productId))
+      .orderBy(asc(storeStockMovements.createdAt), asc(storeStockMovements.id));
+
+    let running = parseDecimal(0);
+    for (const row of rows) {
+      running = running.plus(parseDecimal(row.qtyIn)).minus(parseDecimal(row.qtyOut));
+      const nextBalStr = toDbQty(running);
+      if (row.balanceAfter !== nextBalStr) {
+        await this.db
+          .update(storeStockMovements)
+          .set({ balanceAfter: nextBalStr })
+          .where(eq(storeStockMovements.id, row.id));
+      }
+    }
+  }
+
+  async hasTransactionReferences(productId: string): Promise<boolean> {
+    const [purRows, saleRows, nonOpeningMovs] = await Promise.all([
+      this.db
+        .select({ id: storePurchaseItems.id })
+        .from(storePurchaseItems)
+        .where(eq(storePurchaseItems.productId, productId))
+        .limit(1),
+      this.db
+        .select({ id: storeSaleItems.id })
+        .from(storeSaleItems)
+        .where(eq(storeSaleItems.productId, productId))
+        .limit(1),
+      this.db
+        .select({ id: storeStockMovements.id })
+        .from(storeStockMovements)
+        .where(
+          and(
+            eq(storeStockMovements.productId, productId),
+            sql`${storeStockMovements.type} <> 'Opening'`,
+          ),
+        )
+        .limit(1),
+    ]);
+    return purRows.length > 0 || saleRows.length > 0 || nonOpeningMovs.length > 0;
+  }
+
+  async deleteProductAndOpeningMovements(productId: string): Promise<void> {
+    await this.db.delete(storeStockMovements).where(eq(storeStockMovements.productId, productId));
+    await this.db.delete(storeProducts).where(eq(storeProducts.id, productId));
+  }
+
+  async findMovementByNoForProduct(
+    productId: string,
+    movementNo: string,
+  ): Promise<typeof storeStockMovements.$inferSelect | null> {
+    const normalized = movementNo.trim().toUpperCase();
+    const rows = await this.db
+      .select()
+      .from(storeStockMovements)
+      .where(
+        and(
+          eq(storeStockMovements.productId, productId),
+          sql`upper(${storeStockMovements.movementNo}) = ${normalized}`,
+        ),
+      )
+      .for('update')
+      .limit(1);
+    return rows[0] ?? null;
+  }
+
+  async updateAdjustmentMovement(
+    movementId: string,
+    productId: string,
+    qtyOut: string,
+    partyOrDescription: string,
+  ): Promise<void> {
+    await this.db
+      .update(storeStockMovements)
+      .set({ qtyOut, partyOrDescription })
+      .where(eq(storeStockMovements.id, movementId));
+    await this.resequenceMovements(productId);
+  }
+
+  async deleteAdjustmentMovement(movementId: string, productId: string): Promise<void> {
+    await this.db.delete(storeStockMovements).where(eq(storeStockMovements.id, movementId));
+    await this.resequenceMovements(productId);
   }
 }
 

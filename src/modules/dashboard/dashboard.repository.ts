@@ -139,8 +139,8 @@ export class DrizzleDashboardRepository {
         ),
       db
         .select({
-          storeBal: sql<string>`COALESCE(SUM(${customers.storeBalance}), '0.00')`,
-          aaratBal: sql<string>`COALESCE(SUM(${customers.aaratBalance}), '0.00')`,
+          storeBal: sql<string>`COALESCE(SUM(GREATEST(${customers.storeBalance}, 0)), '0.00')`,
+          aaratBal: sql<string>`COALESCE(SUM(GREATEST(${customers.aaratBalance}, 0)), '0.00')`,
         })
         .from(customers),
       db

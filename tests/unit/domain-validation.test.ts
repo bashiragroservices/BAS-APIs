@@ -3,6 +3,7 @@ import { adjustCommoditySchema, saveCommoditySchema } from '../../src/modules/aa
 import { saveAaratPurchaseSchema } from '../../src/modules/aarat/purchases/aaratPurchases.schema.js';
 import { saveAaratSaleSchema } from '../../src/modules/aarat/sales/aaratSales.schema.js';
 import {
+  createCustomerSchema,
   receiveCustomerPaymentSchema,
   updateCustomerSchema,
 } from '../../src/modules/store/customers/customers.schema.js';
@@ -176,5 +177,102 @@ describe('Domain Zod validation schemas', () => {
         ratePerUnit: 4200,
       }).success,
     ).toBe(true);
+  });
+
+  it('allows optional customer phone number and validates shipping fee & advance applied on invoices', () => {
+    const noPhone = createCustomerSchema.safeParse({
+      name: 'Walk-in Buyer',
+      address: 'Daska',
+    });
+    expect(noPhone.success).toBe(true);
+    if (noPhone.success) {
+      expect(noPhone.data.phone).toBe('');
+    }
+
+    expect(
+      createCustomerSchema.safeParse({
+        name: 'Short Phone Buyer',
+        phone: '123',
+      }).success,
+    ).toBe(false);
+
+    expect(
+      saveSaleSchema.safeParse({
+        customerCode: 'CUS-001',
+        items: [{ productCode: 'PRD-101', qty: 2, rate: 5000 }],
+        shippingFee: 850,
+        advanceApplied: 2000,
+        status: 'Posted',
+      }).success,
+    ).toBe(true);
+
+    expect(
+      saveSaleSchema.safeParse({
+        customerCode: 'CUS-001',
+        items: [{ productCode: 'PRD-101', qty: 2, rate: 5000 }],
+        shippingFee: -100,
+      }).success,
+    ).toBe(false);
+
+    expect(
+      saveAaratSaleSchema.safeParse({
+        customerCode: 'CUS-001',
+        commodityCode: 'CMD-101',
+        qty: 20,
+        unit: 'Mann',
+        ratePerUnit: 4000,
+        shippingFee: 2500,
+        advanceApplied: 10000,
+      }).success,
+    ).toBe(true);
+  });
+
+  it('supports Walk-in Store and Aarat sales with optional name & phone while requiring customerCode otherwise', () => {
+    const storeWalkIn = saveSaleSchema.safeParse({
+      isWalkIn: true,
+      items: [{ productCode: 'PRD-101', qty: 3, rate: 4500 }],
+      receivedAmount: 13500,
+      status: 'Posted',
+    });
+    expect(storeWalkIn.success).toBe(true);
+    if (storeWalkIn.success) {
+      expect(storeWalkIn.data.isWalkIn).toBe(true);
+      expect(storeWalkIn.data.customerName).toBe('');
+      expect(storeWalkIn.data.customerPhone).toBe('');
+    }
+
+    expect(
+      saveSaleSchema.safeParse({
+        isWalkIn: false,
+        items: [{ productCode: 'PRD-101', qty: 3, rate: 4500 }],
+      }).success,
+    ).toBe(false);
+
+    const aaratWalkIn = saveAaratSaleSchema.safeParse({
+      isWalkIn: true,
+      customerName: 'Cash Buyer',
+      customerPhone: '',
+      commodityCode: 'CMD-101',
+      qty: 10,
+      unit: 'Mann',
+      ratePerUnit: 4200,
+      receivedAmount: 42000,
+      status: 'Posted',
+    });
+    expect(aaratWalkIn.success).toBe(true);
+    if (aaratWalkIn.success) {
+      expect(aaratWalkIn.data.isWalkIn).toBe(true);
+      expect(aaratWalkIn.data.customerName).toBe('Cash Buyer');
+    }
+
+    expect(
+      saveAaratSaleSchema.safeParse({
+        isWalkIn: false,
+        commodityCode: 'CMD-101',
+        qty: 10,
+        unit: 'Mann',
+        ratePerUnit: 4200,
+      }).success,
+    ).toBe(false);
   });
 });

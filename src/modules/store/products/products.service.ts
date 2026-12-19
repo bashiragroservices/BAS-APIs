@@ -17,6 +17,7 @@ import type {
   AdjustStockInput,
   CreateProductInput,
   UpdateProductInput,
+  UpdateStockAdjustmentInput,
 } from './products.schema.js';
 import type { ProductDto, StockMovementDto, StoredProduct } from './products.types.js';
 
@@ -210,6 +211,100 @@ export class ProductsService {
       }
       const nextStatus = existing.status === 'Active' ? 'Inactive' : 'Active';
       const updated = await txRepo.toggleStatus(existing.id, nextStatus);
+      return toProductDto(updated);
+    });
+  }
+
+  async deleteProduct(code: string): Promise<{ deletedCode: string }> {
+    return this.repo.withTransaction(async (txRepo) => {
+      const existing = await txRepo.findByCodeForUpdate(code);
+      if (!existing) {
+        throw new NotFoundError('Product not found.');
+      }
+
+      const hasRefs = await txRepo.hasTransactionReferences(existing.id);
+      if (hasRefs) {
+        throw new ConflictError(
+          `Cannot delete product ${existing.code} because purchase, sale, or stock adjustment records exist. Deactivate the product instead.`,
+        );
+      }
+
+      await txRepo.deleteProductAndOpeningMovements(existing.id);
+      return { deletedCode: existing.code };
+    });
+  }
+
+  async updateAdjustment(
+    code: string,
+    movementNo: string,
+    input: UpdateStockAdjustmentInput,
+  ): Promise<ProductDto> {
+    const newQtyOut = parseDecimal(input.qty, 'qty');
+    return this.repo.withTransaction(async (txRepo) => {
+      const product = await txRepo.findByCodeForUpdate(code);
+      if (!product) {
+        throw new NotFoundError('Product not found.');
+      }
+      const mov = await txRepo.findMovementByNoForProduct(product.id, movementNo);
+      if (!mov) {
+        throw new NotFoundError('Stock movement not found.');
+      }
+      if (mov.type !== 'Adjustment') {
+        throw new ConflictError(
+          `Only manual Adjustment movements can be edited here (type: ${mov.type}). Edit the source purchase or sale instead.`,
+        );
+      }
+
+      const oldQtyOut = parseDecimal(mov.qtyOut);
+      const nextAvailable = parseDecimal(product.availableQty).plus(oldQtyOut).minus(newQtyOut);
+      if (nextAvailable.lt(0)) {
+        throw new ConflictError(
+          `Insufficient stock for ${product.code}. Available including this adjustment: ${toDbQty(parseDecimal(product.availableQty).plus(oldQtyOut))}, requested: ${toDbQty(newQtyOut)}.`,
+        );
+      }
+
+      const nextQtyStr = toDbQty(nextAvailable);
+      const updated = await txRepo.updateStockAndPurchasePrice(
+        product.id,
+        nextQtyStr,
+        product.purchasePrice,
+      );
+      await txRepo.updateAdjustmentMovement(mov.id, product.id, toDbQty(newQtyOut), input.reason);
+      return toProductDto(updated);
+    });
+  }
+
+  async deleteAdjustment(code: string, movementNo: string): Promise<ProductDto> {
+    return this.repo.withTransaction(async (txRepo) => {
+      const product = await txRepo.findByCodeForUpdate(code);
+      if (!product) {
+        throw new NotFoundError('Product not found.');
+      }
+      const mov = await txRepo.findMovementByNoForProduct(product.id, movementNo);
+      if (!mov) {
+        throw new NotFoundError('Stock movement not found.');
+      }
+      if (mov.type !== 'Adjustment') {
+        throw new ConflictError(
+          `Only manual Adjustment movements can be deleted here (type: ${mov.type}). Delete the source purchase or sale instead.`,
+        );
+      }
+
+      const nextAvailable = parseDecimal(product.availableQty)
+        .plus(parseDecimal(mov.qtyOut))
+        .minus(parseDecimal(mov.qtyIn));
+      if (nextAvailable.lt(0)) {
+        throw new ConflictError(
+          `Cannot delete adjustment ${mov.movementNo}: resulting stock for ${product.code} would become negative.`,
+        );
+      }
+
+      const updated = await txRepo.updateStockAndPurchasePrice(
+        product.id,
+        toDbQty(nextAvailable),
+        product.purchasePrice,
+      );
+      await txRepo.deleteAdjustmentMovement(mov.id, product.id);
       return toProductDto(updated);
     });
   }

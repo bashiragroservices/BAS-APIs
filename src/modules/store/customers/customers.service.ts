@@ -1,10 +1,14 @@
 import { ConflictError, NotFoundError } from '../../../core/errors/AppError.js';
 import {
+  addMoney,
   compareDecimal,
+  parseDecimal,
   subMoney,
   toDbMoney,
   toMoneyNumber,
 } from '../../../shared/money/money.js';
+import { DrizzleAaratSalesRepository } from '../../aarat/sales/aaratSales.repository.js';
+import { DrizzleSalesRepository } from '../sales/sales.repository.js';
 import { nextDocumentSequence } from '../../../shared/numbering/sequence.js';
 import {
   deriveInitials,
@@ -20,6 +24,7 @@ import type {
   CreateCustomerInput,
   ReceiveCustomerPaymentInput,
   UpdateCustomerInput,
+  UpdateCustomerPaymentInput,
 } from './customers.schema.js';
 import type { CustomerDto, StoredCustomer } from './customers.types.js';
 
@@ -124,14 +129,14 @@ export class CustomersService {
     });
   }
 
-  async update(code: string, input: UpdateCustomerInput): Promise<CustomerDto> {
+  async update(code: string, input: UpdateCustomerInput, actorName = 'Owner'): Promise<CustomerDto> {
     return this.repo.withTransaction(async (txRepo) => {
       const existing = await txRepo.findByCodeForUpdate(code);
       if (!existing) {
         throw new NotFoundError('Customer not found.');
       }
 
-      const updated = await txRepo.updateMetadata(existing.id, {
+      let updated = await txRepo.updateMetadata(existing.id, {
         initials: deriveInitials(input.name),
         name: input.name,
         phone: input.phone,
@@ -139,6 +144,37 @@ export class CustomersService {
         status: input.status,
         notes: input.notes ?? null,
       });
+
+      const openingUpdates: {
+        openingStoreBalance?: string;
+        storeBalance?: string;
+        openingAaratBalance?: string;
+        aaratBalance?: string;
+      } = {};
+
+      if (input.openingBalance !== undefined) {
+        const nextOpenStore = toDbMoney(input.openingBalance, 'openingBalance');
+        const deltaStore = subMoney(nextOpenStore, existing.openingStoreBalance);
+        if (!deltaStore.isZero()) {
+          const nextStoreBal = addMoney(existing.storeBalance, deltaStore);
+          openingUpdates.openingStoreBalance = nextOpenStore;
+          openingUpdates.storeBalance = toDbMoney(nextStoreBal);
+        }
+      }
+
+      if (input.openingAaratBalance !== undefined) {
+        const nextOpenAarat = toDbMoney(input.openingAaratBalance, 'openingAaratBalance');
+        const deltaAarat = subMoney(nextOpenAarat, existing.openingAaratBalance);
+        if (!deltaAarat.isZero()) {
+          const nextAaratBal = addMoney(existing.aaratBalance, deltaAarat);
+          openingUpdates.openingAaratBalance = nextOpenAarat;
+          openingUpdates.aaratBalance = toDbMoney(nextAaratBal);
+        }
+      }
+
+      if (Object.keys(openingUpdates).length > 0) {
+        updated = await txRepo.updateOpeningBalances(existing.id, openingUpdates, actorName);
+      }
 
       return toCustomerDto(updated);
     });
@@ -179,108 +215,189 @@ export class CustomersService {
       }
 
       const db = txRepo.getDbExecutor();
-      const paymentNo = await nextDocumentSequence(db, 'PAY', { padLength: 4 });
       const txDate = new Date(`${input.date}T12:00:00Z`);
 
       if (input.division === 'Agriculture Store') {
-        if (compareDecimal(amountStr, customer.storeBalance) > 0) {
-          throw new ConflictError(
-            `Payment of PKR ${amountStr} exceeds Store receivable balance of PKR ${customer.storeBalance}.`,
-          );
+        const salesRepo = new DrizzleSalesRepository(db);
+        const openInvoices = await txRepo.listOpenPostedStoreSalesForUpdate(customer.id);
+        let remainingAmount = parseDecimal(amountStr);
+        let runningBalance = parseDecimal(customer.storeBalance);
+
+        for (const inv of openInvoices) {
+          if (remainingAmount.lte(0)) break;
+          const invDue = subMoney(inv.totalAmount, inv.receivedAmount);
+          if (invDue.lte(0)) continue;
+
+          const alloc = remainingAmount.lte(invDue) ? remainingAmount : invDue;
+          const allocStr = toDbMoney(alloc);
+          const nextInvRec = toDbMoney(addMoney(inv.receivedAmount, allocStr));
+          await salesRepo.updateReceivedAmount(inv.id, nextInvRec);
+
+          const paymentNo = await nextDocumentSequence(db, 'PAY', { padLength: 4 });
+          const ref = input.reference || paymentNo;
+          runningBalance = subMoney(runningBalance, allocStr);
+
+          await txRepo.createStorePayment({
+            paymentNo,
+            customerId: customer.id,
+            saleId: inv.id,
+            paymentDate: input.date,
+            amount: allocStr,
+            method: input.method,
+            reference: ref,
+            notes: input.notes ? `${input.notes} (${inv.saleNo})` : `Allocated to ${inv.saleNo}`,
+            recordedByUserId: actor.userId,
+            recordedByName: actor.userName,
+          });
+
+          await txRepo.createStoreKhataEntry({
+            customerId: customer.id,
+            entryDate: input.date,
+            referenceNo: ref,
+            entryType: 'Payment',
+            description: `Payment received for ${inv.saleNo} via ${input.method}`,
+            debit: '0.00',
+            credit: allocStr,
+            runningBalance: toDbMoney(runningBalance),
+            method: input.method,
+            recordedByName: actor.userName,
+          });
+
+          remainingAmount = subMoney(remainingAmount, alloc);
         }
 
-        const unpaidStoreSales = await txRepo.sumPostedUnpaidStoreSales(customer.id);
-        const unbilledOpening = subMoney(customer.storeBalance, unpaidStoreSales);
-        if (unbilledOpening.lte(0)) {
-          throw new ConflictError(
-            'Store customer payments against invoices must be recorded in the Store Sales module so sale invoices update automatically.',
-          );
+        if (remainingAmount.gt(0)) {
+          const remStr = toDbMoney(remainingAmount);
+          const openingReceivable = runningBalance.gt(0) ? runningBalance : parseDecimal(0);
+          runningBalance = subMoney(runningBalance, remStr);
+          const paymentNo = await nextDocumentSequence(db, 'PAY', { padLength: 4 });
+          const ref = input.reference || paymentNo;
+          const description = openingReceivable.lte(0)
+            ? `Advance payment credit via ${input.method}`
+            : parseDecimal(remStr).gt(openingReceivable)
+              ? `Opening settlement & advance credit via ${input.method}`
+              : `Opening Store balance settlement via ${input.method}`;
+
+          await txRepo.createStorePayment({
+            paymentNo,
+            customerId: customer.id,
+            saleId: null,
+            paymentDate: input.date,
+            amount: remStr,
+            method: input.method,
+            reference: ref,
+            notes: input.notes ?? (runningBalance.lt(0) ? 'Customer advance credit' : null),
+            recordedByUserId: actor.userId,
+            recordedByName: actor.userName,
+          });
+
+          await txRepo.createStoreKhataEntry({
+            customerId: customer.id,
+            entryDate: input.date,
+            referenceNo: ref,
+            entryType: 'Payment',
+            description,
+            debit: '0.00',
+            credit: remStr,
+            runningBalance: toDbMoney(runningBalance),
+            method: input.method,
+            recordedByName: actor.userName,
+          });
         }
-        if (compareDecimal(amountStr, unbilledOpening) > 0) {
-          throw new ConflictError(
-            `Only PKR ${toDbMoney(unbilledOpening)} of brought-forward Store opening balance can be settled directly. Receive the remaining PKR ${unpaidStoreSales} against open Store Sales.`,
-          );
-        }
 
-        const nextBalance = toDbMoney(subMoney(customer.storeBalance, amountStr));
-        await txRepo.createStorePayment({
-          paymentNo,
-          customerId: customer.id,
-          saleId: null,
-          paymentDate: input.date,
-          amount: amountStr,
-          method: input.method,
-          reference: input.reference || paymentNo,
-          notes: input.notes ?? null,
-          recordedByUserId: actor.userId,
-          recordedByName: actor.userName,
-        });
-
-        await txRepo.createStoreKhataEntry({
-          customerId: customer.id,
-          entryDate: input.date,
-          referenceNo: input.reference || paymentNo,
-          entryType: 'Payment',
-          description: `Opening Store balance settlement via ${input.method}`,
-          debit: '0.00',
-          credit: amountStr,
-          runningBalance: nextBalance,
-          method: input.method,
-          recordedByName: actor.userName,
-        });
-
-        const updated = await txRepo.updateStoreBalance(customer.id, nextBalance, txDate);
+        const updated = await txRepo.updateStoreBalance(customer.id, toDbMoney(runningBalance), txDate);
         return toCustomerDto(updated);
       }
 
       // Division: Aarat Trading (strictly isolated balance & ledger)
-      if (compareDecimal(amountStr, customer.aaratBalance) > 0) {
-        throw new ConflictError(
-          `Payment of PKR ${amountStr} exceeds Aarat receivable balance of PKR ${customer.aaratBalance}.`,
-        );
+      const aaratSalesRepo = new DrizzleAaratSalesRepository(db);
+      const openAaratInvoices = await txRepo.listOpenPostedAaratSalesForUpdate(customer.id);
+      let remainingAmount = parseDecimal(amountStr);
+      let runningBalance = parseDecimal(customer.aaratBalance);
+
+      for (const inv of openAaratInvoices) {
+        if (remainingAmount.lte(0)) break;
+        const invDue = subMoney(inv.totalAmount, inv.receivedAmount);
+        if (invDue.lte(0)) continue;
+
+        const alloc = remainingAmount.lte(invDue) ? remainingAmount : invDue;
+        const allocStr = toDbMoney(alloc);
+        const nextInvRec = toDbMoney(addMoney(inv.receivedAmount, allocStr));
+        await aaratSalesRepo.updateReceivedAmount(inv.id, nextInvRec);
+
+        const paymentNo = await nextDocumentSequence(db, 'PAY', { padLength: 4 });
+        const ref = input.reference || paymentNo;
+        runningBalance = subMoney(runningBalance, allocStr);
+
+        await txRepo.createAaratPayment({
+          paymentNo,
+          customerId: customer.id,
+          saleId: inv.id,
+          paymentDate: input.date,
+          amount: allocStr,
+          method: input.method,
+          reference: ref,
+          notes: input.notes ? `${input.notes} (${inv.saleNo})` : `Allocated to ${inv.saleNo}`,
+          recordedByUserId: actor.userId,
+          recordedByName: actor.userName,
+        });
+
+        await txRepo.createAaratKhataEntry({
+          customerId: customer.id,
+          entryDate: input.date,
+          referenceNo: ref,
+          entryType: 'Payment',
+          description: `Aarat receipt for ${inv.saleNo} via ${input.method}`,
+          debit: '0.00',
+          credit: allocStr,
+          runningBalance: toDbMoney(runningBalance),
+          method: input.method,
+          recordedByName: actor.userName,
+        });
+
+        remainingAmount = subMoney(remainingAmount, alloc);
       }
 
-      const unpaidAaratSales = await txRepo.sumPostedUnpaidAaratSales(customer.id);
-      const unbilledAaratOpening = subMoney(customer.aaratBalance, unpaidAaratSales);
-      if (unbilledAaratOpening.lte(0)) {
-        throw new ConflictError(
-          'Aarat customer payments against invoices must be recorded in the Aarat Sales module so sale invoices update automatically.',
-        );
+      if (remainingAmount.gt(0)) {
+        const remStr = toDbMoney(remainingAmount);
+        const openingReceivable = runningBalance.gt(0) ? runningBalance : parseDecimal(0);
+        runningBalance = subMoney(runningBalance, remStr);
+        const paymentNo = await nextDocumentSequence(db, 'PAY', { padLength: 4 });
+        const ref = input.reference || paymentNo;
+        const description = openingReceivable.lte(0)
+          ? `Aarat advance payment credit via ${input.method}`
+          : parseDecimal(remStr).gt(openingReceivable)
+            ? `Opening Aarat settlement & advance credit via ${input.method}`
+            : `Opening Aarat balance settlement via ${input.method}`;
+
+        await txRepo.createAaratPayment({
+          paymentNo,
+          customerId: customer.id,
+          saleId: null,
+          paymentDate: input.date,
+          amount: remStr,
+          method: input.method,
+          reference: ref,
+          notes: input.notes ?? (runningBalance.lt(0) ? 'Customer Aarat advance credit' : null),
+          recordedByUserId: actor.userId,
+          recordedByName: actor.userName,
+        });
+
+        await txRepo.createAaratKhataEntry({
+          customerId: customer.id,
+          entryDate: input.date,
+          referenceNo: ref,
+          entryType: 'Payment',
+          description,
+          debit: '0.00',
+          credit: remStr,
+          runningBalance: toDbMoney(runningBalance),
+          method: input.method,
+          recordedByName: actor.userName,
+        });
       }
-      if (compareDecimal(amountStr, unbilledAaratOpening) > 0) {
-        throw new ConflictError(
-          `Only PKR ${toDbMoney(unbilledAaratOpening)} of brought-forward Aarat opening balance can be settled directly. Receive the remaining PKR ${unpaidAaratSales} against open Aarat Sales.`,
-        );
-      }
 
-      const nextBalance = toDbMoney(subMoney(customer.aaratBalance, amountStr));
-      await txRepo.createAaratPayment({
-        paymentNo,
-        customerId: customer.id,
-        saleId: null,
-        paymentDate: input.date,
-        amount: amountStr,
-        method: input.method,
-        reference: input.reference || paymentNo,
-        notes: input.notes ?? null,
-        recordedByUserId: actor.userId,
-        recordedByName: actor.userName,
-      });
-
-      await txRepo.createAaratKhataEntry({
-        customerId: customer.id,
-        entryDate: input.date,
-        referenceNo: input.reference || paymentNo,
-        entryType: 'Payment',
-        description: `Opening Aarat balance settlement via ${input.method}`,
-        debit: '0.00',
-        credit: amountStr,
-        runningBalance: nextBalance,
-        method: input.method,
-        recordedByName: actor.userName,
-      });
-
-      const updated = await txRepo.updateAaratBalance(customer.id, nextBalance, txDate);
+      const updated = await txRepo.updateAaratBalance(customer.id, toDbMoney(runningBalance), txDate);
       return toCustomerDto(updated);
     });
   }
@@ -294,6 +411,141 @@ export class CustomersService {
       throw new NotFoundError('Customer not found.');
     }
     return this.repo.listLedgerEntries(customer.id, customer.code, division);
+  }
+
+  async deleteCustomer(code: string): Promise<{ deletedCode: string }> {
+    return this.repo.withTransaction(async (txRepo) => {
+      const existing = await txRepo.findByCodeForUpdate(code);
+      if (!existing) throw new NotFoundError('Customer not found.');
+
+      const hasRefs = await txRepo.hasTransactionReferences(existing.id);
+      if (hasRefs) {
+        throw new ConflictError(
+          `Cannot delete customer ${existing.code} because sales or payments exist. Delete those entries first or set status to Inactive.`,
+        );
+      }
+
+      await txRepo.deleteCustomerAndOpeningEntries(existing.id);
+      return { deletedCode: existing.code };
+    });
+  }
+
+  async updatePayment(
+    code: string,
+    paymentNo: string,
+    input: UpdateCustomerPaymentInput,
+  ): Promise<CustomerDto> {
+    const nextAmountStr = toDbMoney(input.amount, 'amount');
+    return this.repo.withTransaction(async (txRepo) => {
+      const customer = await txRepo.findByCodeForUpdate(code);
+      if (!customer) throw new NotFoundError('Customer not found.');
+
+      const found = await txRepo.findPaymentByNoForUpdate(customer.id, paymentNo);
+      if (!found) throw new NotFoundError('Customer payment not found.');
+
+      const delta = subMoney(nextAmountStr, found.row.amount);
+      const db = txRepo.getDbExecutor();
+      const txDate = new Date(`${input.date}T12:00:00Z`);
+
+      if (found.division === 'Agriculture Store') {
+        if (found.row.saleId) {
+          const salesRepo = new DrizzleSalesRepository(db);
+          const sale = await salesRepo.findByIdOrNoForUpdate(found.row.saleId);
+          if (!sale) throw new NotFoundError('Linked Store sale not found.');
+          const nextRec = addMoney(sale.receivedAmount, delta);
+          if (nextRec.lt(0) || nextRec.gt(parseDecimal(sale.totalAmount))) {
+            throw new ConflictError(
+              `Updated payment exceeds Store sale total (PKR ${sale.totalAmount}).`,
+            );
+          }
+          await salesRepo.updateReceivedAmount(sale.id, toDbMoney(nextRec));
+        }
+
+        const nextStoreBal = subMoney(customer.storeBalance, delta);
+
+        await txRepo.updatePaymentRecord(customer.id, found, {
+          amount: nextAmountStr,
+          date: input.date,
+          method: input.method,
+          reference: input.reference || found.row.paymentNo,
+          notes: input.notes ?? null,
+        });
+        const updated = await txRepo.updateStoreBalance(customer.id, toDbMoney(nextStoreBal), txDate);
+        return toCustomerDto(updated);
+      }
+
+      if (found.row.saleId) {
+        const aaratSalesRepo = new DrizzleAaratSalesRepository(db);
+        const sale = await aaratSalesRepo.findByIdOrNoForUpdate(found.row.saleId);
+        if (!sale) throw new NotFoundError('Linked Aarat sale not found.');
+        const nextRec = addMoney(sale.receivedAmount, delta);
+        if (nextRec.lt(0) || nextRec.gt(parseDecimal(sale.totalAmount))) {
+          throw new ConflictError(
+            `Updated payment exceeds Aarat sale total (PKR ${sale.totalAmount}).`,
+          );
+        }
+        await aaratSalesRepo.updateReceivedAmount(sale.id, toDbMoney(nextRec));
+      }
+
+      const nextAaratBal = subMoney(customer.aaratBalance, delta);
+
+      await txRepo.updatePaymentRecord(customer.id, found, {
+        amount: nextAmountStr,
+        date: input.date,
+        method: input.method,
+        reference: input.reference || found.row.paymentNo,
+        notes: input.notes ?? null,
+      });
+      const updated = await txRepo.updateAaratBalance(customer.id, toDbMoney(nextAaratBal), txDate);
+      return toCustomerDto(updated);
+    });
+  }
+
+  async deletePayment(code: string, paymentNo: string): Promise<CustomerDto> {
+    return this.repo.withTransaction(async (txRepo) => {
+      const customer = await txRepo.findByCodeForUpdate(code);
+      if (!customer) throw new NotFoundError('Customer not found.');
+
+      const found = await txRepo.findPaymentByNoForUpdate(customer.id, paymentNo);
+      if (!found) throw new NotFoundError('Customer payment not found.');
+
+      const db = txRepo.getDbExecutor();
+      if (found.division === 'Agriculture Store') {
+        if (found.row.saleId) {
+          const salesRepo = new DrizzleSalesRepository(db);
+          const sale = await salesRepo.findByIdOrNoForUpdate(found.row.saleId);
+          if (sale) {
+            const nextRec = subMoney(sale.receivedAmount, found.row.amount);
+            await salesRepo.updateReceivedAmount(sale.id, toDbMoney(nextRec.lt(0) ? 0 : nextRec));
+          }
+        }
+        const nextStoreBal = addMoney(customer.storeBalance, found.row.amount);
+        await txRepo.deletePaymentRecord(customer.id, found);
+        const updated = await txRepo.updateStoreBalance(
+          customer.id,
+          toDbMoney(nextStoreBal),
+          new Date(),
+        );
+        return toCustomerDto(updated);
+      }
+
+      if (found.row.saleId) {
+        const aaratSalesRepo = new DrizzleAaratSalesRepository(db);
+        const sale = await aaratSalesRepo.findByIdOrNoForUpdate(found.row.saleId);
+        if (sale) {
+          const nextRec = subMoney(sale.receivedAmount, found.row.amount);
+          await aaratSalesRepo.updateReceivedAmount(sale.id, toDbMoney(nextRec.lt(0) ? 0 : nextRec));
+        }
+      }
+      const nextAaratBal = addMoney(customer.aaratBalance, found.row.amount);
+      await txRepo.deletePaymentRecord(customer.id, found);
+      const updated = await txRepo.updateAaratBalance(
+        customer.id,
+        toDbMoney(nextAaratBal),
+        new Date(),
+      );
+      return toCustomerDto(updated);
+    });
   }
 }
 

@@ -15,7 +15,11 @@ import {
   defaultCommoditiesRepository,
   DrizzleCommoditiesRepository,
 } from './commodities.repository.js';
-import type { AdjustCommodityInput, SaveCommodityInput } from './commodities.schema.js';
+import type {
+  AdjustCommodityInput,
+  SaveCommodityInput,
+  UpdateCommodityAdjustmentInput,
+} from './commodities.schema.js';
 import type {
   CommodityDto,
   CommodityMovementDto,
@@ -182,6 +186,104 @@ export class CommoditiesService {
         });
       }
 
+      return toCommodityDto(updated);
+    });
+  }
+
+  async deleteCommodity(code: string): Promise<{ deletedCode: string }> {
+    return this.repo.withTransaction(async (_tx, txRepo) => {
+      const existing = await txRepo.findByCodeForUpdate(code);
+      if (!existing) {
+        throw new NotFoundError('Commodity not found.');
+      }
+
+      const hasRefs = await txRepo.hasTransactionReferences(existing.id);
+      if (hasRefs) {
+        throw new ConflictError(
+          `Cannot delete commodity ${existing.code} because Aarat purchase, sale, or stock adjustment records exist. Deactivate the commodity instead.`,
+        );
+      }
+
+      await txRepo.deleteCommodityAndOpeningMovements(existing.id);
+      return { deletedCode: existing.code };
+    });
+  }
+
+  async updateAdjustment(
+    code: string,
+    movementNo: string,
+    input: UpdateCommodityAdjustmentInput,
+  ): Promise<CommodityDto> {
+    const newReduceMann = parseDecimal(input.qtyMann, 'qtyMann');
+    return this.repo.withTransaction(async (_tx, txRepo) => {
+      const commodity = await txRepo.findByCodeForUpdate(code);
+      if (!commodity) {
+        throw new NotFoundError('Commodity not found.');
+      }
+      const mov = await txRepo.findMovementByNoForCommodity(commodity.id, movementNo);
+      if (!mov) {
+        throw new NotFoundError('Commodity movement not found.');
+      }
+      if (mov.type !== 'Adjustment') {
+        throw new ConflictError(
+          `Only manual Adjustment movements can be edited here (type: ${mov.type}). Edit the source Aarat purchase or sale instead.`,
+        );
+      }
+
+      const nextChange = newReduceMann.neg();
+      const nextAvail = parseDecimal(commodity.availMann)
+        .minus(parseDecimal(mov.qtyChangeMann))
+        .plus(nextChange);
+      if (nextAvail.lt(0)) {
+        throw new ConflictError(
+          `Insufficient stock for ${commodity.code}. Available would drop below zero.`,
+        );
+      }
+
+      const updated = await txRepo.updateStockAndAvgRate(
+        commodity.id,
+        toDbMann(nextAvail),
+        commodity.avgRatePerMann,
+      );
+      await txRepo.updateAdjustmentMovement(
+        mov.id,
+        commodity.id,
+        toDbMann(nextChange),
+        input.reason,
+      );
+      return toCommodityDto(updated);
+    });
+  }
+
+  async deleteAdjustment(code: string, movementNo: string): Promise<CommodityDto> {
+    return this.repo.withTransaction(async (_tx, txRepo) => {
+      const commodity = await txRepo.findByCodeForUpdate(code);
+      if (!commodity) {
+        throw new NotFoundError('Commodity not found.');
+      }
+      const mov = await txRepo.findMovementByNoForCommodity(commodity.id, movementNo);
+      if (!mov) {
+        throw new NotFoundError('Commodity movement not found.');
+      }
+      if (mov.type !== 'Adjustment') {
+        throw new ConflictError(
+          `Only manual Adjustment movements can be deleted here (type: ${mov.type}). Delete the source Aarat purchase or sale instead.`,
+        );
+      }
+
+      const nextAvail = parseDecimal(commodity.availMann).minus(parseDecimal(mov.qtyChangeMann));
+      if (nextAvail.lt(0)) {
+        throw new ConflictError(
+          `Cannot delete adjustment ${mov.movementNo}: resulting stock for ${commodity.code} would become negative.`,
+        );
+      }
+
+      const updated = await txRepo.updateStockAndAvgRate(
+        commodity.id,
+        toDbMann(nextAvail),
+        commodity.avgRatePerMann,
+      );
+      await txRepo.deleteAdjustmentMovement(mov.id, commodity.id);
       return toCommodityDto(updated);
     });
   }

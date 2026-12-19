@@ -33,5 +33,16 @@ export const adjustCommoditySchema = z.object({
   reason: z.string().trim().min(2, 'Adjustment reason is required.').max(240),
 });
 
+export const commodityMovementParamSchema = z.object({
+  code: z.string().trim().min(1).max(32),
+  movementNo: z.string().trim().min(1).max(32),
+});
+
+export const updateCommodityAdjustmentSchema = z.object({
+  qtyMann: z.coerce.number().positive('Reduction quantity must be greater than zero.').max(999_999_999),
+  reason: z.string().trim().min(2, 'Adjustment reason is required.').max(240),
+});
+
 export type SaveCommodityInput = z.infer<typeof saveCommoditySchema>;
 export type AdjustCommodityInput = z.infer<typeof adjustCommoditySchema>;
+export type UpdateCommodityAdjustmentInput = z.infer<typeof updateCommodityAdjustmentSchema>;

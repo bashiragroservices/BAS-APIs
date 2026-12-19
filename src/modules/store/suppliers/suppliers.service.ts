@@ -1,10 +1,13 @@
 import { ConflictError, NotFoundError } from '../../../core/errors/AppError.js';
 import {
+  addMoney,
   compareDecimal,
+  parseDecimal,
   subMoney,
   toDbMoney,
   toMoneyNumber,
 } from '../../../shared/money/money.js';
+import { DrizzlePurchasesRepository } from '../purchases/purchases.repository.js';
 import { nextDocumentSequence } from '../../../shared/numbering/sequence.js';
 import {
   deriveInitials,
@@ -104,7 +107,7 @@ export class SuppliersService {
     });
   }
 
-  async update(codeOrName: string, input: UpdateSupplierInput): Promise<SupplierDto> {
+  async update(codeOrName: string, input: UpdateSupplierInput, actorName = 'Owner'): Promise<SupplierDto> {
     return this.repo.withTransaction(async (txRepo) => {
       const existing = await txRepo.findByCodeOrName(codeOrName);
       if (!existing) {
@@ -115,7 +118,7 @@ export class SuppliersService {
         throw new NotFoundError('Supplier not found.');
       }
 
-      const updated = await txRepo.updateMetadata(locked.id, {
+      let updated = await txRepo.updateMetadata(locked.id, {
         initials: deriveInitials(input.name),
         name: input.name,
         contactPerson: input.contactPerson ?? null,
@@ -124,6 +127,25 @@ export class SuppliersService {
         status: input.status,
         notes: input.notes ?? null,
       });
+
+      if (input.openingBalance !== undefined) {
+        const nextOpenStr = toDbMoney(input.openingBalance, 'openingBalance');
+        const deltaOpen = subMoney(nextOpenStr, locked.openingBalance);
+        if (!deltaOpen.isZero()) {
+          const nextCurBal = addMoney(locked.currentBalance, deltaOpen);
+          if (nextCurBal.lt(0)) {
+            throw new ConflictError(
+              `Cannot reduce opening balance below settled payments (current balance would become negative).`,
+            );
+          }
+          updated = await txRepo.updateOpeningBalance(
+            locked.id,
+            nextOpenStr,
+            toDbMoney(nextCurBal),
+            actorName,
+          );
+        }
+      }
 
       return toSupplierDto(updated);
     });
@@ -233,6 +255,107 @@ export class SuppliersService {
       throw new NotFoundError('Supplier not found.');
     }
     return this.repo.listLedgerEntries(supplier.id, supplier.code);
+  }
+
+  async deleteSupplier(codeOrName: string): Promise<{ deletedCode: string }> {
+    return this.repo.withTransaction(async (txRepo) => {
+      const existing = await txRepo.findByCodeOrName(codeOrName);
+      if (!existing) {
+        throw new NotFoundError('Supplier not found.');
+      }
+      const locked = await txRepo.findByCodeForUpdate(existing.code);
+      if (!locked) {
+        throw new NotFoundError('Supplier not found.');
+      }
+      const hasRefs = await txRepo.hasTransactionReferences(locked.id);
+      if (hasRefs) {
+        throw new ConflictError(
+          `Cannot delete supplier ${locked.code} because purchases or payments exist. Delete those entries first or set status to Inactive.`,
+        );
+      }
+      await txRepo.deleteSupplierAndOpeningEntries(locked.id);
+      return { deletedCode: locked.code };
+    });
+  }
+
+  async updatePayment(
+    code: string,
+    paymentNo: string,
+    input: MakeSupplierPaymentInput,
+  ): Promise<SupplierDto> {
+    const nextAmountStr = toDbMoney(input.amount, 'amount');
+    return this.repo.withTransaction(async (txRepo) => {
+      const supplier = await txRepo.findByCodeForUpdate(code);
+      if (!supplier) throw new NotFoundError('Supplier not found.');
+
+      const payment = await txRepo.findPaymentByNoForUpdate(supplier.id, paymentNo);
+      if (!payment) throw new NotFoundError('Supplier payment not found.');
+
+      const delta = subMoney(nextAmountStr, payment.amount);
+      if (payment.purchaseId) {
+        const purchasesRepo = new DrizzlePurchasesRepository(txRepo.getDbExecutor());
+        const purchase = await purchasesRepo.findByIdOrNoForUpdate(payment.purchaseId);
+        if (!purchase) throw new NotFoundError('Linked purchase not found.');
+        const nextPaid = addMoney(purchase.paidAmount, delta);
+        if (nextPaid.lt(0) || nextPaid.gt(parseDecimal(purchase.totalAmount))) {
+          throw new ConflictError(
+            `Updated payment amount exceeds purchase total (PKR ${purchase.totalAmount}).`,
+          );
+        }
+        await purchasesRepo.updatePaidAmount(purchase.id, toDbMoney(nextPaid));
+      }
+
+      const nextSupplierBal = subMoney(supplier.currentBalance, delta);
+      if (nextSupplierBal.lt(0)) {
+        throw new ConflictError('Updated payment exceeds current supplier payable balance.');
+      }
+
+      await txRepo.updatePaymentRecord(payment.id, supplier.id, payment, {
+        amount: nextAmountStr,
+        date: input.date,
+        method: input.method,
+        reference: input.reference || payment.paymentNo,
+        notes: input.notes ?? null,
+      });
+
+      const updated = await txRepo.updateBalanceAndLastTx(
+        supplier.id,
+        toDbMoney(nextSupplierBal),
+        new Date(`${input.date}T12:00:00Z`),
+      );
+      return toSupplierDto(updated);
+    });
+  }
+
+  async deletePayment(code: string, paymentNo: string): Promise<SupplierDto> {
+    return this.repo.withTransaction(async (txRepo) => {
+      const supplier = await txRepo.findByCodeForUpdate(code);
+      if (!supplier) throw new NotFoundError('Supplier not found.');
+
+      const payment = await txRepo.findPaymentByNoForUpdate(supplier.id, paymentNo);
+      if (!payment) throw new NotFoundError('Supplier payment not found.');
+
+      if (payment.purchaseId) {
+        const purchasesRepo = new DrizzlePurchasesRepository(txRepo.getDbExecutor());
+        const purchase = await purchasesRepo.findByIdOrNoForUpdate(payment.purchaseId);
+        if (purchase) {
+          const nextPaid = subMoney(purchase.paidAmount, payment.amount);
+          await purchasesRepo.updatePaidAmount(
+            purchase.id,
+            toDbMoney(nextPaid.lt(0) ? 0 : nextPaid),
+          );
+        }
+      }
+
+      const nextSupplierBal = addMoney(supplier.currentBalance, payment.amount);
+      await txRepo.deletePaymentRecord(supplier.id, payment);
+      const updated = await txRepo.updateBalanceAndLastTx(
+        supplier.id,
+        toDbMoney(nextSupplierBal),
+        new Date(),
+      );
+      return toSupplierDto(updated);
+    });
   }
 }
 

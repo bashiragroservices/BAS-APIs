@@ -106,6 +106,59 @@ export function calculateWeightedAverageCost(
   return totalValue.div(totalQty).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
 }
 
+export function revertWeightedAverageCost(
+  currentQty: DecimalInput,
+  currentAvgCost: DecimalInput,
+  removedQty: DecimalInput,
+  removedUnitCost: DecimalInput,
+): Decimal {
+  const curQty = parseDecimal(currentQty, 'currentQty');
+  const curAvg = parseDecimal(currentAvgCost, 'currentAvgCost');
+  const remQty = parseDecimal(removedQty, 'removedQty');
+  const remCost = parseDecimal(removedUnitCost, 'removedUnitCost');
+
+  const remainingQty = curQty.minus(remQty);
+  if (remainingQty.lte(0)) {
+    return curAvg.toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+  }
+
+  const remainingValue = curQty.times(curAvg).minus(remQty.times(remCost));
+  if (remainingValue.lt(0)) {
+    return curAvg.toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+  }
+
+  return remainingValue.div(remainingQty).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+}
+
+export function reconcileWeightedAverageCostAfterEdit(
+  currentQty: DecimalInput,
+  currentAvgCost: DecimalInput,
+  oldQty: DecimalInput,
+  oldUnitCost: DecimalInput,
+  newQty: DecimalInput,
+  newUnitCost: DecimalInput,
+): Decimal {
+  const curQty = parseDecimal(currentQty, 'currentQty');
+  const remQty = parseDecimal(oldQty, 'oldQty');
+  const addQty = parseDecimal(newQty, 'newQty');
+
+  const preEditQty = curQty.minus(remQty);
+  const preEditAvg =
+    remQty.gt(0) && preEditQty.gt(0)
+      ? revertWeightedAverageCost(curQty, currentAvgCost, remQty, oldUnitCost)
+      : parseDecimal(currentAvgCost, 'currentAvgCost');
+
+  if (addQty.lte(0)) {
+    return preEditAvg.toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+  }
+
+  if (preEditQty.lte(0)) {
+    return parseDecimal(newUnitCost, 'newUnitCost').toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+  }
+
+  return calculateWeightedAverageCost(preEditQty, preEditAvg, addQty, newUnitCost);
+}
+
 export function convertKgToMann(weightKg: DecimalInput, kgPerMann: DecimalInput = 40): Decimal {
   const kg = parseDecimal(weightKg, 'weightKg');
   const perMann = parseDecimal(kgPerMann, 'kgPerMann');

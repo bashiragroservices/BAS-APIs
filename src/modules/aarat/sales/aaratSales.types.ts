@@ -8,6 +8,7 @@ export interface AaratSaleDto {
   id: string;
   date: string;
   isoDate: string;
+  isWalkIn: boolean;
   customerCode: string;
   customerName: string;
   customerPhone: string;
@@ -18,7 +19,9 @@ export interface AaratSaleDto {
   qtyInMann: number;
   ratePerUnit: number;
   discount: number;
+  shippingFee: number;
   totalAmount: number;
+  advanceApplied: number;
   receivedAmount: number;
   status: DocumentLifecycleStatus;
   dispatchRef?: string;
@@ -30,7 +33,8 @@ export interface StoredAaratSaleHeader {
   id: string;
   saleNo: string;
   saleDate: string;
-  customerId: string;
+  isWalkIn: boolean;
+  customerId: string | null;
   customerCode: string;
   customerName: string;
   customerPhone: string;
@@ -42,7 +46,9 @@ export interface StoredAaratSaleHeader {
   qtyInMann: string;
   ratePerUnit: string;
   discount: string;
+  shippingFee: string;
   totalAmount: string;
+  advanceApplied: string;
   receivedAmount: string;
   status: DocumentLifecycleStatus;
   dispatchRef: string | null;

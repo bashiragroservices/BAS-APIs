@@ -4,8 +4,10 @@ import { getValidatedParams, getValidatedQuery } from '../../../core/middleware/
 import { computeOffset, paginationQuerySchema } from '../../../shared/pagination/pagination.js';
 import {
   commodityCodeParamSchema,
+  commodityMovementParamSchema,
   type AdjustCommodityInput,
   type SaveCommodityInput,
+  type UpdateCommodityAdjustmentInput,
 } from './commodities.schema.js';
 import { defaultCommoditiesService, type CommoditiesService } from './commodities.service.js';
 
@@ -64,6 +66,33 @@ export class CommoditiesController {
     const params = getValidatedParams(res, commodityCodeParamSchema);
     const input = req.body as AdjustCommodityInput;
     const updated = await this.service.adjustStock(params.code, input, auth.userId);
+    res.status(200).json(updated);
+  };
+
+  updateByCode = async (req: Request, res: Response): Promise<void> => {
+    const auth = getAuthContext(res);
+    const params = getValidatedParams(res, commodityCodeParamSchema);
+    const input = req.body as SaveCommodityInput;
+    const saved = await this.service.save({ ...input, code: params.code }, auth.userId);
+    res.status(200).json(saved);
+  };
+
+  remove = async (_req: Request, res: Response): Promise<void> => {
+    const params = getValidatedParams(res, commodityCodeParamSchema);
+    const result = await this.service.deleteCommodity(params.code);
+    res.status(200).json(result);
+  };
+
+  updateAdjustment = async (req: Request, res: Response): Promise<void> => {
+    const params = getValidatedParams(res, commodityMovementParamSchema);
+    const input = req.body as UpdateCommodityAdjustmentInput;
+    const updated = await this.service.updateAdjustment(params.code, params.movementNo, input);
+    res.status(200).json(updated);
+  };
+
+  deleteAdjustment = async (_req: Request, res: Response): Promise<void> => {
+    const params = getValidatedParams(res, commodityMovementParamSchema);
+    const updated = await this.service.deleteAdjustment(params.code, params.movementNo);
     res.status(200).json(updated);
   };
 }

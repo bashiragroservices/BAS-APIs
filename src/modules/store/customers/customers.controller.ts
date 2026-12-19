@@ -5,9 +5,11 @@ import { computeOffset, paginationQuerySchema } from '../../../shared/pagination
 import {
   customerCodeParamSchema,
   customerLedgerQuerySchema,
+  customerPaymentIdParamSchema,
   type CreateCustomerInput,
   type ReceiveCustomerPaymentInput,
   type UpdateCustomerInput,
+  type UpdateCustomerPaymentInput,
 } from './customers.schema.js';
 import { defaultCustomersService, type CustomersService } from './customers.service.js';
 
@@ -42,9 +44,10 @@ export class CustomersController {
   };
 
   update = async (req: Request, res: Response): Promise<void> => {
+    const auth = getAuthContext(res);
     const params = getValidatedParams(res, customerCodeParamSchema);
     const input = req.body as UpdateCustomerInput;
-    const updated = await this.service.update(params.code, input);
+    const updated = await this.service.update(params.code, input, auth.user.name);
     res.status(200).json(updated);
   };
 
@@ -70,5 +73,24 @@ export class CustomersController {
     const query = getValidatedQuery(res, customerLedgerQuerySchema);
     const entries = await this.service.getLedger(params.code, query.division);
     res.status(200).json(entries);
+  };
+
+  remove = async (_req: Request, res: Response): Promise<void> => {
+    const params = getValidatedParams(res, customerCodeParamSchema);
+    const result = await this.service.deleteCustomer(params.code);
+    res.status(200).json(result);
+  };
+
+  updatePayment = async (req: Request, res: Response): Promise<void> => {
+    const params = getValidatedParams(res, customerPaymentIdParamSchema);
+    const input = req.body as UpdateCustomerPaymentInput;
+    const updated = await this.service.updatePayment(params.code, params.paymentNo, input);
+    res.status(200).json(updated);
+  };
+
+  deletePayment = async (_req: Request, res: Response): Promise<void> => {
+    const params = getValidatedParams(res, customerPaymentIdParamSchema);
+    const updated = await this.service.deletePayment(params.code, params.paymentNo);
+    res.status(200).json(updated);
   };
 }

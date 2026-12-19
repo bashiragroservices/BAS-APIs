@@ -7,6 +7,7 @@ import { FarmersController } from './farmers.controller.js';
 import {
   createFarmerSchema,
   farmerCodeParamSchema,
+  farmerPaymentIdParamSchema,
   makeFarmerPaymentSchema,
   updateFarmerSchema,
 } from './farmers.schema.js';
@@ -33,6 +34,18 @@ export function createAaratFarmersRouter(service: FarmersService = defaultFarmer
     validateParams(farmerCodeParamSchema),
     validateBody(makeFarmerPaymentSchema),
     controller.makePayment,
+  );
+  router.delete('/:code', validateParams(farmerCodeParamSchema), controller.remove);
+  router.put(
+    '/:code/payments/:paymentNo',
+    validateParams(farmerPaymentIdParamSchema),
+    validateBody(makeFarmerPaymentSchema),
+    controller.updatePayment,
+  );
+  router.delete(
+    '/:code/payments/:paymentNo',
+    validateParams(farmerPaymentIdParamSchema),
+    controller.deletePayment,
   );
 
   return router;

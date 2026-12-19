@@ -8,7 +8,9 @@ import {
   adjustStockSchema,
   createProductSchema,
   productCodeParamSchema,
+  productMovementParamSchema,
   updateProductSchema,
+  updateStockAdjustmentSchema,
 } from './products.schema.js';
 import { defaultProductsService, type ProductsService } from './products.service.js';
 
@@ -46,6 +48,22 @@ export function createStoreStockRouter(
     '/products/:code/toggle-status',
     validateParams(productCodeParamSchema),
     controller.toggleStatus,
+  );
+  router.delete(
+    '/products/:code',
+    validateParams(productCodeParamSchema),
+    controller.deleteProduct,
+  );
+  router.put(
+    '/products/:code/movements/:movementNo',
+    validateParams(productMovementParamSchema),
+    validateBody(updateStockAdjustmentSchema),
+    controller.updateAdjustment,
+  );
+  router.delete(
+    '/products/:code/movements/:movementNo',
+    validateParams(productMovementParamSchema),
+    controller.deleteAdjustment,
   );
   router.get('/movements', validateQuery(paginationQuerySchema), controller.listAllMovements);
 

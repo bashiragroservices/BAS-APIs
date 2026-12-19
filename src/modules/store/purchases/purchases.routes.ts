@@ -44,6 +44,7 @@ export function createStorePurchasesRouter(
     validateBody(reversePurchaseSchema),
     controller.reverse,
   );
+  router.delete('/:id', validateParams(purchaseIdParamSchema), controller.remove);
 
   return router;
 }

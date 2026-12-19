@@ -4,9 +4,11 @@ import { getValidatedParams, getValidatedQuery } from '../../../core/middleware/
 import { computeOffset, paginationQuerySchema } from '../../../shared/pagination/pagination.js';
 import {
   productCodeParamSchema,
+  productMovementParamSchema,
   type AdjustStockInput,
   type CreateProductInput,
   type UpdateProductInput,
+  type UpdateStockAdjustmentInput,
 } from './products.schema.js';
 import { defaultProductsService, type ProductsService } from './products.service.js';
 
@@ -77,6 +79,25 @@ export class ProductsController {
   toggleStatus = async (_req: Request, res: Response): Promise<void> => {
     const params = getValidatedParams(res, productCodeParamSchema);
     const updated = await this.service.toggleStatus(params.code);
+    res.status(200).json(updated);
+  };
+
+  deleteProduct = async (_req: Request, res: Response): Promise<void> => {
+    const params = getValidatedParams(res, productCodeParamSchema);
+    const result = await this.service.deleteProduct(params.code);
+    res.status(200).json(result);
+  };
+
+  updateAdjustment = async (req: Request, res: Response): Promise<void> => {
+    const params = getValidatedParams(res, productMovementParamSchema);
+    const input = req.body as UpdateStockAdjustmentInput;
+    const updated = await this.service.updateAdjustment(params.code, params.movementNo, input);
+    res.status(200).json(updated);
+  };
+
+  deleteAdjustment = async (_req: Request, res: Response): Promise<void> => {
+    const params = getValidatedParams(res, productMovementParamSchema);
+    const updated = await this.service.deleteAdjustment(params.code, params.movementNo);
     res.status(200).json(updated);
   };
 }

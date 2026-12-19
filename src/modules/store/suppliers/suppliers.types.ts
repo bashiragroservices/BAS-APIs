@@ -40,7 +40,7 @@ export interface KhataLedgerEntryDto {
   date: string;
   isoDate: string;
   reference: string;
-  type: 'Opening' | 'Purchase' | 'Sale' | 'Payment' | 'Reversal';
+  type: 'Opening' | 'Purchase' | 'Sale' | 'Payment' | 'Reversal' | 'Adjustment';
   description: string;
   deductions?: number;
   debit: number;
@@ -91,7 +91,7 @@ export interface CreateSupplierKhataEntryInput {
   supplierId: string;
   entryDate: string;
   referenceNo: string;
-  entryType: 'Opening' | 'Purchase' | 'Payment' | 'Reversal';
+  entryType: 'Opening' | 'Purchase' | 'Payment' | 'Reversal' | 'Adjustment';
   description: string;
   debit: string;
   credit: string;

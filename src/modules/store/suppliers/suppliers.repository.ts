@@ -1,12 +1,13 @@
-import { desc, eq, ilike, or, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, ilike, or, sql } from 'drizzle-orm';
 import { getDb, withTransaction, type DbExecutor } from '../../../core/database/db.js';
 import {
+  storePurchases,
   storeSupplierKhataEntries,
   storeSupplierPayments,
   storeSuppliers,
 } from '../../../core/database/schema/index.js';
 import { formatDisplayDate, toIsoDate } from '../../../shared/types/common.js';
-import { toMoneyNumber } from '../../../shared/money/money.js';
+import { compareDecimal, parseDecimal, toDbMoney, toMoneyNumber } from '../../../shared/money/money.js';
 import type {
   CreateSupplierKhataEntryInput,
   CreateSupplierPaymentInput,
@@ -15,8 +16,6 @@ import type {
   StoredSupplier,
   UpdateSupplierRecordInput,
 } from './suppliers.types.js';
-import { storePurchases } from '../../../core/database/schema/index.js';
-import { and } from 'drizzle-orm';
 
 export interface SuppliersRepository {
   withTransaction<T>(fn: (txRepo: SuppliersRepository) => Promise<T>): Promise<T>;
@@ -32,6 +31,28 @@ export interface SuppliersRepository {
   createPayment(input: CreateSupplierPaymentInput): Promise<void>;
   createKhataEntry(input: CreateSupplierKhataEntryInput): Promise<void>;
   listLedgerEntries(supplierId: string, supplierCode: string): Promise<KhataLedgerEntryDto[]>;
+  updateOpeningBalance(
+    supplierId: string,
+    openingBalance: string,
+    currentBalance: string,
+    actorName: string,
+  ): Promise<StoredSupplier>;
+  hasTransactionReferences(supplierId: string): Promise<boolean>;
+  deleteSupplierAndOpeningEntries(supplierId: string): Promise<void>;
+  findPaymentByNoForUpdate(
+    supplierId: string,
+    paymentNo: string,
+  ): Promise<typeof storeSupplierPayments.$inferSelect | null>;
+  updatePaymentRecord(
+    paymentId: string,
+    supplierId: string,
+    oldPayment: typeof storeSupplierPayments.$inferSelect,
+    next: { amount: string; date: string; method: string; reference: string; notes: string | null },
+  ): Promise<void>;
+  deletePaymentRecord(
+    supplierId: string,
+    payment: typeof storeSupplierPayments.$inferSelect,
+  ): Promise<void>;
 }
 
 function toStoredSupplier(row: typeof storeSuppliers.$inferSelect): StoredSupplier {
@@ -265,7 +286,8 @@ export class DrizzleSuppliersRepository implements SuppliersRepository {
         row.entryType === 'Opening' ||
         row.entryType === 'Purchase' ||
         row.entryType === 'Payment' ||
-        row.entryType === 'Reversal'
+        row.entryType === 'Reversal' ||
+        row.entryType === 'Adjustment'
           ? row.entryType
           : 'Purchase',
       description: row.description,
@@ -275,6 +297,242 @@ export class DrizzleSuppliersRepository implements SuppliersRepository {
       ...(row.method ? { method: row.method } : {}),
       recordedBy: row.recordedByName,
     }));
+  }
+
+  async deletePaymentsByPurchaseId(
+    purchaseId: string,
+  ): Promise<Array<{ paymentNo: string; reference: string }>> {
+    const rows = await this.db
+      .delete(storeSupplierPayments)
+      .where(eq(storeSupplierPayments.purchaseId, purchaseId))
+      .returning({
+        paymentNo: storeSupplierPayments.paymentNo,
+        reference: storeSupplierPayments.reference,
+      });
+    return rows;
+  }
+
+  async deleteKhataEntriesForDocument(
+    supplierId: string,
+    documentNo: string,
+    linkedPaymentRefs: Array<{ paymentNo: string; reference: string }>,
+  ): Promise<void> {
+    const entries = await this.db
+      .select()
+      .from(storeSupplierKhataEntries)
+      .where(eq(storeSupplierKhataEntries.supplierId, supplierId));
+
+    const refSet = new Set<string>();
+    for (const p of linkedPaymentRefs) {
+      if (p.paymentNo) refSet.add(p.paymentNo);
+      if (p.reference) refSet.add(p.reference);
+    }
+
+    for (const entry of entries) {
+      const matchesDoc = entry.referenceNo === documentNo;
+      const matchesPay =
+        entry.entryType === 'Payment' &&
+        refSet.has(entry.referenceNo) &&
+        (entry.description.includes(documentNo) ||
+          linkedPaymentRefs.some((p) => p.paymentNo === entry.referenceNo));
+      if (matchesDoc || matchesPay) {
+        await this.db
+          .delete(storeSupplierKhataEntries)
+          .where(eq(storeSupplierKhataEntries.id, entry.id));
+      }
+    }
+
+    await this.resequenceKhataBalances(supplierId);
+  }
+
+  async resequenceKhataBalances(supplierId: string): Promise<void> {
+    const entries = await this.db
+      .select()
+      .from(storeSupplierKhataEntries)
+      .where(eq(storeSupplierKhataEntries.supplierId, supplierId))
+      .orderBy(asc(storeSupplierKhataEntries.createdAt), asc(storeSupplierKhataEntries.id));
+
+    let running = parseDecimal(0);
+    for (const row of entries) {
+      running = running.plus(parseDecimal(row.credit)).minus(parseDecimal(row.debit));
+      const nextBalStr = toDbMoney(running);
+      if (row.runningBalance !== nextBalStr) {
+        await this.db
+          .update(storeSupplierKhataEntries)
+          .set({ runningBalance: nextBalStr })
+          .where(eq(storeSupplierKhataEntries.id, row.id));
+      }
+    }
+  }
+
+  async updateOpeningBalance(
+    supplierId: string,
+    openingBalance: string,
+    currentBalance: string,
+    actorName: string,
+  ): Promise<StoredSupplier> {
+    const rows = await this.db
+      .update(storeSuppliers)
+      .set({ openingBalance, currentBalance, updatedAt: new Date() })
+      .where(eq(storeSuppliers.id, supplierId))
+      .returning();
+    const updated = rows[0];
+    if (!updated) throw new Error('Failed to update supplier opening balance.');
+
+    const existingOpening = await this.db
+      .select()
+      .from(storeSupplierKhataEntries)
+      .where(
+        and(
+          eq(storeSupplierKhataEntries.supplierId, supplierId),
+          eq(storeSupplierKhataEntries.entryType, 'Opening'),
+        ),
+      )
+      .limit(1);
+
+    if (existingOpening[0]) {
+      if (compareDecimal(openingBalance, 0) === 0) {
+        await this.db
+          .delete(storeSupplierKhataEntries)
+          .where(eq(storeSupplierKhataEntries.id, existingOpening[0].id));
+      } else {
+        await this.db
+          .update(storeSupplierKhataEntries)
+          .set({ credit: openingBalance, debit: '0.00' })
+          .where(eq(storeSupplierKhataEntries.id, existingOpening[0].id));
+      }
+    } else if (compareDecimal(openingBalance, 0) > 0) {
+      await this.db.insert(storeSupplierKhataEntries).values({
+        supplierId,
+        entryDate: toIsoDate(updated.createdAt),
+        referenceNo: updated.code,
+        entryType: 'Opening',
+        description: 'Opening brought forward payable balance',
+        debit: '0.00',
+        credit: openingBalance,
+        runningBalance: openingBalance,
+        method: null,
+        recordedByName: actorName,
+      });
+    }
+
+    await this.resequenceKhataBalances(supplierId);
+    return toStoredSupplier(updated);
+  }
+
+  async hasTransactionReferences(supplierId: string): Promise<boolean> {
+    const [purRows, payRows] = await Promise.all([
+      this.db
+        .select({ id: storePurchases.id })
+        .from(storePurchases)
+        .where(eq(storePurchases.supplierId, supplierId))
+        .limit(1),
+      this.db
+        .select({ id: storeSupplierPayments.id })
+        .from(storeSupplierPayments)
+        .where(eq(storeSupplierPayments.supplierId, supplierId))
+        .limit(1),
+    ]);
+    return purRows.length > 0 || payRows.length > 0;
+  }
+
+  async deleteSupplierAndOpeningEntries(supplierId: string): Promise<void> {
+    await this.db
+      .delete(storeSupplierKhataEntries)
+      .where(eq(storeSupplierKhataEntries.supplierId, supplierId));
+    await this.db.delete(storeSuppliers).where(eq(storeSuppliers.id, supplierId));
+  }
+
+  async findPaymentByNoForUpdate(
+    supplierId: string,
+    paymentNo: string,
+  ): Promise<typeof storeSupplierPayments.$inferSelect | null> {
+    const normalized = paymentNo.trim().toUpperCase();
+    const rows = await this.db
+      .select()
+      .from(storeSupplierPayments)
+      .where(
+        and(
+          eq(storeSupplierPayments.supplierId, supplierId),
+          sql`(upper(${storeSupplierPayments.paymentNo}) = ${normalized} OR upper(${storeSupplierPayments.reference}) = ${normalized})`,
+        ),
+      )
+      .for('update')
+      .limit(1);
+    return rows[0] ?? null;
+  }
+
+  private async findPaymentKhataEntry(
+    supplierId: string,
+    payment: typeof storeSupplierPayments.$inferSelect,
+  ) {
+    const entries = await this.db
+      .select()
+      .from(storeSupplierKhataEntries)
+      .where(
+        and(
+          eq(storeSupplierKhataEntries.supplierId, supplierId),
+          eq(storeSupplierKhataEntries.entryType, 'Payment'),
+        ),
+      )
+      .orderBy(desc(storeSupplierKhataEntries.createdAt));
+
+    return (
+      entries.find(
+        (e) =>
+          (e.referenceNo === payment.reference || e.referenceNo === payment.paymentNo) &&
+          e.debit === payment.amount,
+      ) ??
+      entries.find((e) => e.referenceNo === payment.reference || e.referenceNo === payment.paymentNo) ??
+      null
+    );
+  }
+
+  async updatePaymentRecord(
+    paymentId: string,
+    supplierId: string,
+    oldPayment: typeof storeSupplierPayments.$inferSelect,
+    next: { amount: string; date: string; method: string; reference: string; notes: string | null },
+  ): Promise<void> {
+    const nextRef = next.reference || oldPayment.paymentNo;
+    await this.db
+      .update(storeSupplierPayments)
+      .set({
+        amount: next.amount,
+        paymentDate: next.date,
+        method: next.method,
+        reference: nextRef,
+        notes: next.notes,
+      })
+      .where(eq(storeSupplierPayments.id, paymentId));
+
+    const khataEntry = await this.findPaymentKhataEntry(supplierId, oldPayment);
+    if (khataEntry) {
+      await this.db
+        .update(storeSupplierKhataEntries)
+        .set({
+          entryDate: next.date,
+          referenceNo: nextRef,
+          debit: next.amount,
+          method: next.method,
+        })
+        .where(eq(storeSupplierKhataEntries.id, khataEntry.id));
+    }
+    await this.resequenceKhataBalances(supplierId);
+  }
+
+  async deletePaymentRecord(
+    supplierId: string,
+    payment: typeof storeSupplierPayments.$inferSelect,
+  ): Promise<void> {
+    const khataEntry = await this.findPaymentKhataEntry(supplierId, payment);
+    await this.db.delete(storeSupplierPayments).where(eq(storeSupplierPayments.id, payment.id));
+    if (khataEntry) {
+      await this.db
+        .delete(storeSupplierKhataEntries)
+        .where(eq(storeSupplierKhataEntries.id, khataEntry.id));
+    }
+    await this.resequenceKhataBalances(supplierId);
   }
 }
 

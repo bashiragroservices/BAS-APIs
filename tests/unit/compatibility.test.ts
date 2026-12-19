@@ -51,6 +51,7 @@ describe('Frontend-backend compatibility normalization & invariants', () => {
     expect(frontendResult).toEqual({
       subtotalStr: '2000.00',
       discountStr: '150.00',
+      shippingFeeStr: '0.00',
       totalAmountStr: '1850.00',
     });
 
@@ -63,6 +64,7 @@ describe('Frontend-backend compatibility normalization & invariants', () => {
     expect(directApiResult).toEqual({
       subtotalStr: '2000.00',
       discountStr: '150.00',
+      shippingFeeStr: '0.00',
       totalAmountStr: '1850.00',
     });
 

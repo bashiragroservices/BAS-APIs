@@ -4,6 +4,7 @@ import { getValidatedParams, getValidatedQuery } from '../../../core/middleware/
 import { computeOffset, paginationQuerySchema } from '../../../shared/pagination/pagination.js';
 import {
   farmerCodeParamSchema,
+  farmerPaymentIdParamSchema,
   type CreateFarmerInput,
   type MakeFarmerPaymentInput,
   type UpdateFarmerInput,
@@ -41,9 +42,10 @@ export class FarmersController {
   };
 
   update = async (req: Request, res: Response): Promise<void> => {
+    const auth = getAuthContext(res);
     const params = getValidatedParams(res, farmerCodeParamSchema);
     const input = req.body as UpdateFarmerInput;
-    const updated = await this.service.update(params.code, input);
+    const updated = await this.service.update(params.code, input, auth.user.name);
     res.status(200).json(updated);
   };
 
@@ -62,5 +64,24 @@ export class FarmersController {
     const params = getValidatedParams(res, farmerCodeParamSchema);
     const entries = await this.service.getLedger(params.code);
     res.status(200).json(entries);
+  };
+
+  remove = async (_req: Request, res: Response): Promise<void> => {
+    const params = getValidatedParams(res, farmerCodeParamSchema);
+    const result = await this.service.deleteFarmer(params.code);
+    res.status(200).json(result);
+  };
+
+  updatePayment = async (req: Request, res: Response): Promise<void> => {
+    const params = getValidatedParams(res, farmerPaymentIdParamSchema);
+    const input = req.body as MakeFarmerPaymentInput;
+    const updated = await this.service.updatePayment(params.code, params.paymentNo, input);
+    res.status(200).json(updated);
+  };
+
+  deletePayment = async (_req: Request, res: Response): Promise<void> => {
+    const params = getValidatedParams(res, farmerPaymentIdParamSchema);
+    const updated = await this.service.deletePayment(params.code, params.paymentNo);
+    res.status(200).json(updated);
   };
 }

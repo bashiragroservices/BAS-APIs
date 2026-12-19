@@ -10,6 +10,8 @@ import {
   compareDecimal,
   mulMoney,
   parseDecimal,
+  reconcileWeightedAverageCostAfterEdit,
+  revertWeightedAverageCost,
   subMoney,
   sumMoney,
   toDbMoney,
@@ -136,10 +138,13 @@ export class PurchasesService {
       if (!existing) {
         throw new NotFoundError('Purchase record not found.');
       }
-      if (existing.status !== 'Draft') {
+      if (existing.status === 'Reversed') {
         throw new ConflictError(
-          `Purchase ${existing.purchaseNo} is ${existing.status} and cannot be edited. Reverse and create a replacement document instead.`,
+          `Purchase ${existing.purchaseNo} is Reversed and cannot be edited.`,
         );
+      }
+      if (existing.status === 'Posted') {
+        return this.editPostedPurchase(tx, txPurchasesRepo, existing, input, actor);
       }
 
       return this.persistAndMaybePost(
@@ -151,6 +156,272 @@ export class PurchasesService {
         actor,
       );
     });
+  }
+
+  private async editPostedPurchase(
+    tx: DbExecutor,
+    txPurchasesRepo: DrizzlePurchasesRepository,
+    existing: StoredPurchaseHeader,
+    input: SavePurchaseInput,
+    actor: { userId: string; userName: string },
+  ): Promise<PurchaseRecordDto> {
+    if (input.status === 'Draft') {
+      throw new ConflictError(
+        `Posted purchase ${existing.purchaseNo} cannot be changed back to Draft. Reverse or delete it instead.`,
+      );
+    }
+
+    const txSuppliersRepo = new DrizzleSuppliersRepository(tx);
+    const txProductsRepo = new DrizzleProductsRepository(tx);
+
+    const supplierLookup = await txSuppliersRepo.findByCodeOrName(input.supplierCode);
+    if (!supplierLookup) {
+      throw new NotFoundError(`Supplier "${input.supplierCode}" not found.`);
+    }
+    const newSupplier = await txSuppliersRepo.findByIdForUpdate(supplierLookup.id);
+    if (!newSupplier) {
+      throw new NotFoundError('Supplier not found.');
+    }
+    if (newSupplier.status !== 'Active') {
+      throw new ConflictError(`Supplier ${newSupplier.code} is Inactive and cannot receive posted purchases.`);
+    }
+
+    const supplierChanged = newSupplier.id !== existing.supplierId;
+    if (supplierChanged && parseDecimal(existing.paidAmount).gt(0)) {
+      throw new ConflictError(
+        `Cannot change supplier on ${existing.purchaseNo} because payments (PKR ${existing.paidAmount}) are already recorded.`,
+      );
+    }
+
+    const oldItems = await txPurchasesRepo.listItemsByPurchaseId(existing.id);
+    const allCodes = [
+      ...oldItems.map((i) => i.productCode.trim().toUpperCase()),
+      ...input.items.map((i) => i.productCode.trim().toUpperCase()),
+    ];
+    const lockedProducts = await txProductsRepo.findByCodesForUpdate(allCodes);
+    const productByCode = new Map<string, StoredProduct>();
+    for (const p of lockedProducts) {
+      productByCode.set(p.code.toUpperCase(), p);
+    }
+
+    const oldAgg = new Map<string, { qty: ReturnType<typeof parseDecimal>; value: ReturnType<typeof parseDecimal> }>();
+    for (const item of oldItems) {
+      const code = item.productCode.toUpperCase();
+      const prev = oldAgg.get(code) ?? { qty: parseDecimal(0), value: parseDecimal(0) };
+      oldAgg.set(code, {
+        qty: prev.qty.plus(parseDecimal(item.qty)),
+        value: prev.value.plus(mulMoney(item.qty, item.rate)),
+      });
+    }
+
+    const computedItems: SavePurchaseItemData[] = [];
+    const lineTotals: string[] = [];
+    const newAgg = new Map<string, { qty: ReturnType<typeof parseDecimal>; value: ReturnType<typeof parseDecimal> }>();
+
+    for (const line of input.items) {
+      const code = line.productCode.trim().toUpperCase();
+      const product = productByCode.get(code);
+      if (!product) {
+        throw new NotFoundError(`Product "${line.productCode}" not found.`);
+      }
+      if (product.status !== 'Active') {
+        throw new ConflictError(`Product "${product.code}" is Inactive.`);
+      }
+
+      const qtyStr = toDbQty(line.qty, 'qty');
+      const rateStr = toDbMoney(line.rate, 'rate');
+      const lineTotalStr = toDbMoney(mulMoney(qtyStr, rateStr));
+      lineTotals.push(lineTotalStr);
+
+      const prev = newAgg.get(code) ?? { qty: parseDecimal(0), value: parseDecimal(0) };
+      newAgg.set(code, {
+        qty: prev.qty.plus(parseDecimal(qtyStr)),
+        value: prev.value.plus(parseDecimal(lineTotalStr)),
+      });
+
+      computedItems.push({
+        productId: product.id,
+        productCode: product.code,
+        productName: product.name,
+        category: product.category,
+        packing: product.packing,
+        unit: product.unit,
+        qty: qtyStr,
+        rate: rateStr,
+        lineTotal: lineTotalStr,
+      });
+    }
+
+    const purchaseDate = resolveDocumentIsoDate(input.isoDate, input.date);
+    const subtotalStr = toDbMoney(sumMoney(lineTotals));
+    const otherChargesStr = toDbMoney(input.otherCharges, 'otherCharges');
+    const totalAmountDec = addMoney(subtotalStr, otherChargesStr);
+    if (totalAmountDec.lt(0)) {
+      throw new ValidationError(
+        `Net discount in otherCharges (${otherChargesStr}) cannot exceed purchase subtotal (${subtotalStr}).`,
+      );
+    }
+    const totalAmountStr = toDbMoney(totalAmountDec);
+
+    if (totalAmountDec.lt(parseDecimal(existing.paidAmount))) {
+      throw new ConflictError(
+        `Purchase total (PKR ${totalAmountStr}) cannot be less than already paid amount (PKR ${existing.paidAmount}).`,
+      );
+    }
+
+    const allUniqueCodes = [...new Set([...oldAgg.keys(), ...newAgg.keys()])];
+    for (const code of allUniqueCodes) {
+      const prod = productByCode.get(code);
+      if (!prod) continue;
+      const oldQty = oldAgg.get(code)?.qty ?? parseDecimal(0);
+      const newQty = newAgg.get(code)?.qty ?? parseDecimal(0);
+      const finalQty = parseDecimal(prod.availableQty).minus(oldQty).plus(newQty);
+      if (finalQty.lt(0)) {
+        throw new ConflictError(
+          `Cannot edit purchase ${existing.purchaseNo}: stock for ${code} would drop below zero because existing stock has already been sold or adjusted.`,
+        );
+      }
+    }
+
+    const oldSupplier = supplierChanged
+      ? await txSuppliersRepo.findByIdForUpdate(existing.supplierId)
+      : newSupplier;
+    if (!oldSupplier) {
+      throw new NotFoundError('Original supplier not found.');
+    }
+
+    const deltaAmount = totalAmountDec.minus(parseDecimal(existing.totalAmount));
+    if (supplierChanged) {
+      if (compareDecimal(existing.totalAmount, oldSupplier.currentBalance) > 0) {
+        throw new ConflictError(
+          `Cannot reassign supplier on ${existing.purchaseNo}: original supplier balance is lower than the purchase total.`,
+        );
+      }
+    } else if (!deltaAmount.isZero()) {
+      const candidateBal = addMoney(oldSupplier.currentBalance, deltaAmount);
+      if (candidateBal.lt(0)) {
+        throw new ConflictError(
+          `Cannot edit purchase ${existing.purchaseNo}: resulting supplier payable balance cannot be negative.`,
+        );
+      }
+    }
+
+    // Apply product stock & weighted average reconciliation
+    for (const code of allUniqueCodes) {
+      const prod = productByCode.get(code);
+      if (!prod) continue;
+      const oldEntry = oldAgg.get(code);
+      const newEntry = newAgg.get(code);
+      const oldQty = oldEntry?.qty ?? parseDecimal(0);
+      const newQty = newEntry?.qty ?? parseDecimal(0);
+      const oldAvg = oldQty.gt(0) && oldEntry ? oldEntry.value.div(oldQty) : parseDecimal(0);
+      const newAvg = newQty.gt(0) && newEntry ? newEntry.value.div(newQty) : parseDecimal(0);
+
+      const finalQty = parseDecimal(prod.availableQty).minus(oldQty).plus(newQty);
+      const finalQtyStr = toDbQty(finalQty);
+      const nextAvgPriceStr = toDbMoney(
+        reconcileWeightedAverageCostAfterEdit(
+          prod.availableQty,
+          prod.purchasePrice,
+          oldQty,
+          oldAvg,
+          newQty,
+          newAvg,
+        ),
+      );
+
+      await txProductsRepo.updateStockAndPurchasePrice(prod.id, finalQtyStr, nextAvgPriceStr);
+
+      const qtyDiff = newQty.minus(oldQty);
+      if (!qtyDiff.isZero()) {
+        const movementNo = await nextDocumentSequence(tx, 'MOV', { padLength: 4 });
+        await txProductsRepo.createMovement({
+          movementNo,
+          productId: prod.id,
+          productCode: prod.code,
+          movementDate: purchaseDate,
+          referenceNo: existing.purchaseNo,
+          type: 'Adjustment',
+          partyOrDescription: `Purchase edited — ${newSupplier.name}`,
+          qtyIn: qtyDiff.gt(0) ? toDbQty(qtyDiff) : '0.000',
+          qtyOut: qtyDiff.lt(0) ? toDbQty(qtyDiff.abs()) : '0.000',
+          balanceAfter: finalQtyStr,
+          createdByUserId: actor.userId,
+        });
+      }
+    }
+
+    // Update header & items (preserving paidAmount & original postedAt)
+    const saved = await txPurchasesRepo.replaceDraftHeaderAndItems(
+      existing.id,
+      {
+        purchaseDate,
+        supplierId: newSupplier.id,
+        supplierCode: newSupplier.code,
+        supplierName: newSupplier.name,
+        supplierPhone: newSupplier.phone,
+        itemsCount: computedItems.length,
+        subtotal: subtotalStr,
+        otherCharges: otherChargesStr,
+        totalAmount: totalAmountStr,
+        paidAmount: existing.paidAmount,
+        status: 'Posted',
+        notes: input.notes ?? null,
+        postedAt: existing.postedAt ?? new Date(),
+      },
+      computedItems,
+    );
+
+    const txTime = new Date(`${purchaseDate}T12:00:00Z`);
+    if (supplierChanged) {
+      const nextOldBal = toDbMoney(subMoney(oldSupplier.currentBalance, existing.totalAmount));
+      await txSuppliersRepo.createKhataEntry({
+        supplierId: oldSupplier.id,
+        entryDate: purchaseDate,
+        referenceNo: existing.purchaseNo,
+        entryType: 'Reversal',
+        description: `Purchase ${existing.purchaseNo} reassigned to ${newSupplier.name}`,
+        debit: existing.totalAmount,
+        credit: '0.00',
+        runningBalance: nextOldBal,
+        method: null,
+        recordedByName: actor.userName,
+      });
+      await txSuppliersRepo.updateBalanceAndLastTx(oldSupplier.id, nextOldBal, txTime);
+
+      const nextNewBal = toDbMoney(addMoney(newSupplier.currentBalance, totalAmountStr));
+      await txSuppliersRepo.createKhataEntry({
+        supplierId: newSupplier.id,
+        entryDate: purchaseDate,
+        referenceNo: existing.purchaseNo,
+        entryType: 'Purchase',
+        description: `Store purchase ${existing.purchaseNo} (${String(computedItems.length)} items)`,
+        debit: '0.00',
+        credit: totalAmountStr,
+        runningBalance: nextNewBal,
+        method: null,
+        recordedByName: actor.userName,
+      });
+      await txSuppliersRepo.updateBalanceAndLastTx(newSupplier.id, nextNewBal, txTime);
+    } else if (!deltaAmount.isZero()) {
+      const nextBal = toDbMoney(addMoney(oldSupplier.currentBalance, deltaAmount));
+      await txSuppliersRepo.createKhataEntry({
+        supplierId: oldSupplier.id,
+        entryDate: purchaseDate,
+        referenceNo: existing.purchaseNo,
+        entryType: 'Adjustment',
+        description: `Edited purchase ${existing.purchaseNo} (total ${existing.totalAmount} -> ${totalAmountStr})`,
+        debit: deltaAmount.lt(0) ? toDbMoney(deltaAmount.abs()) : '0.00',
+        credit: deltaAmount.gt(0) ? toDbMoney(deltaAmount) : '0.00',
+        runningBalance: nextBal,
+        method: null,
+        recordedByName: actor.userName,
+      });
+      await txSuppliersRepo.updateBalanceAndLastTx(oldSupplier.id, nextBal, txTime);
+    }
+
+    const payments = await txPurchasesRepo.listPaymentsByPurchaseId(saved.header.id);
+    return toPurchaseDto(saved.header, saved.items, payments);
   }
 
   private async persistAndMaybePost(
@@ -576,6 +847,126 @@ export class PurchasesService {
       const reversedHeader = await txPurchasesRepo.markReversed(header.id, reason, new Date());
       const payments = await txPurchasesRepo.listPaymentsByPurchaseId(header.id);
       return toPurchaseDto(reversedHeader, items, payments);
+    });
+  }
+
+  async deletePurchase(
+    idOrNo: string,
+    actor: { userId: string; userName: string },
+  ): Promise<{ deletedId: string }> {
+    return this.repo.withTransaction(async (tx, txPurchasesRepo) => {
+      const header = await txPurchasesRepo.findByIdOrNoForUpdate(idOrNo);
+      if (!header) {
+        throw new NotFoundError('Purchase record not found.');
+      }
+
+      if (header.status === 'Draft') {
+        await txPurchasesRepo.deleteById(header.id);
+        return { deletedId: header.purchaseNo };
+      }
+
+      const items = await txPurchasesRepo.listItemsByPurchaseId(header.id);
+      const txProductsRepo = new DrizzleProductsRepository(tx);
+      const txSuppliersRepo = new DrizzleSuppliersRepository(tx);
+
+      const supplier = await txSuppliersRepo.findByIdForUpdate(header.supplierId);
+      if (!supplier) {
+        throw new NotFoundError('Supplier not found.');
+      }
+
+      const productIds: string[] = [];
+      if (header.status === 'Posted') {
+        const lockedProducts = await txProductsRepo.findByCodesForUpdate(
+          items.map((item) => item.productCode),
+        );
+        const productByCode = new Map<string, StoredProduct>();
+        for (const p of lockedProducts) {
+          productByCode.set(p.code.toUpperCase(), p);
+        }
+
+        const aggByCode = new Map<string, { qty: ReturnType<typeof parseDecimal>; value: ReturnType<typeof parseDecimal> }>();
+        for (const item of items) {
+          const code = item.productCode.toUpperCase();
+          const prev = aggByCode.get(code) ?? { qty: parseDecimal(0), value: parseDecimal(0) };
+          aggByCode.set(code, {
+            qty: prev.qty.plus(parseDecimal(item.qty)),
+            value: prev.value.plus(mulMoney(item.qty, item.rate)),
+          });
+        }
+
+        for (const [code, agg] of aggByCode.entries()) {
+          const prod = productByCode.get(code);
+          if (!prod || parseDecimal(prod.availableQty).lt(agg.qty)) {
+            throw new ConflictError(
+              `Cannot delete purchase ${header.purchaseNo}: stock for ${code} has already been consumed or adjusted.`,
+            );
+          }
+          productIds.push(prod.id);
+        }
+
+        const unpaidAmount = subMoney(header.totalAmount, header.paidAmount);
+        if (compareDecimal(unpaidAmount, supplier.currentBalance) > 0) {
+          throw new ConflictError(
+            `Cannot delete purchase ${header.purchaseNo}: supplier payable balance is lower than the unpaid invoice portion.`,
+          );
+        }
+
+        for (const [code, agg] of aggByCode.entries()) {
+          const prod = productByCode.get(code);
+          if (!prod) continue;
+          const nextQtyStr = toDbQty(parseDecimal(prod.availableQty).minus(agg.qty));
+          const avgRemovedRate = agg.qty.gt(0) ? agg.value.div(agg.qty) : parseDecimal(0);
+          const nextPriceStr = toDbMoney(
+            revertWeightedAverageCost(prod.availableQty, prod.purchasePrice, agg.qty, avgRemovedRate),
+          );
+          await txProductsRepo.updateStockAndPurchasePrice(prod.id, nextQtyStr, nextPriceStr);
+        }
+
+        const nextSupplierBal = toDbMoney(subMoney(supplier.currentBalance, unpaidAmount));
+        await txSuppliersRepo.updateBalanceAndLastTx(supplier.id, nextSupplierBal, new Date());
+      } else {
+        // Reversed: check if payments were recorded prior to reversal and revert paidAmount if any
+        const lockedProducts = await txProductsRepo.findByCodesForUpdate(
+          items.map((item) => item.productCode),
+        );
+        for (const p of lockedProducts) productIds.push(p.id);
+      }
+
+      const deletedPayRefs = await txSuppliersRepo.deletePaymentsByPurchaseId(header.id);
+      const removedMovements = await txProductsRepo.tryDeleteMovementsByReference(
+        productIds,
+        header.purchaseNo,
+      );
+      if (!removedMovements && header.status === 'Posted') {
+        const todayIso = toIsoDate(new Date());
+        for (const item of items) {
+          const prod = await txProductsRepo.findByCodeForUpdate(item.productCode);
+          if (!prod) continue;
+          const movementNo = await nextDocumentSequence(tx, 'MOV', { padLength: 4 });
+          await txProductsRepo.createMovement({
+            movementNo,
+            productId: prod.id,
+            productCode: prod.code,
+            movementDate: todayIso,
+            referenceNo: header.purchaseNo,
+            type: 'Reversal',
+            partyOrDescription: `Deleted purchase ${header.purchaseNo}`,
+            qtyIn: '0.000',
+            qtyOut: item.qty,
+            balanceAfter: prod.availableQty,
+            createdByUserId: actor.userId,
+          });
+        }
+      }
+
+      await txSuppliersRepo.deleteKhataEntriesForDocument(
+        supplier.id,
+        header.purchaseNo,
+        deletedPayRefs,
+      );
+      await txPurchasesRepo.deleteById(header.id);
+
+      return { deletedId: header.purchaseNo };
     });
   }
 }

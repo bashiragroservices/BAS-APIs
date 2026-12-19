@@ -1,10 +1,12 @@
-import { desc, eq, ilike, or, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, ilike, or, sql } from 'drizzle-orm';
 import { getDb, withTransaction, type DbExecutor } from '../../../core/database/db.js';
 import {
   aaratCommodities,
   aaratCommodityMovements,
+  aaratPurchases,
+  aaratSales,
 } from '../../../core/database/schema/index.js';
-import { toMannNumber } from '../../../shared/money/money.js';
+import { parseDecimal, toDbMann, toMannNumber } from '../../../shared/money/money.js';
 import { formatDisplayDate } from '../../../shared/types/common.js';
 import type {
   CommodityCategory,
@@ -206,6 +208,128 @@ export class DrizzleCommoditiesRepository {
 
   async createMovement(input: CreateCommodityMovementInput): Promise<void> {
     await this.db.insert(aaratCommodityMovements).values(input);
+  }
+
+  async tryDeleteMovementsByReference(commodityIds: string[], referenceNo: string): Promise<boolean> {
+    const uniqueIds = [...new Set(commodityIds)];
+    for (const commodityId of uniqueIds) {
+      const rows = await this.db
+        .select()
+        .from(aaratCommodityMovements)
+        .where(eq(aaratCommodityMovements.commodityId, commodityId))
+        .orderBy(asc(aaratCommodityMovements.createdAt), asc(aaratCommodityMovements.id));
+
+      const remaining = rows.filter((r) => r.referenceNo !== referenceNo);
+      let running = parseDecimal(0);
+      for (const r of remaining) {
+        running = running.plus(parseDecimal(r.qtyChangeMann));
+        if (running.lt(0)) {
+          return false;
+        }
+      }
+    }
+
+    for (const commodityId of uniqueIds) {
+      await this.db
+        .delete(aaratCommodityMovements)
+        .where(
+          sql`${aaratCommodityMovements.commodityId} = ${commodityId} AND ${aaratCommodityMovements.referenceNo} = ${referenceNo}`,
+        );
+      await this.resequenceMovements(commodityId);
+    }
+    return true;
+  }
+
+  async resequenceMovements(commodityId: string): Promise<void> {
+    const rows = await this.db
+      .select()
+      .from(aaratCommodityMovements)
+      .where(eq(aaratCommodityMovements.commodityId, commodityId))
+      .orderBy(asc(aaratCommodityMovements.createdAt), asc(aaratCommodityMovements.id));
+
+    let running = parseDecimal(0);
+    for (const row of rows) {
+      running = running.plus(parseDecimal(row.qtyChangeMann));
+      const nextBalStr = toDbMann(running);
+      if (row.balanceAfterMann !== nextBalStr) {
+        await this.db
+          .update(aaratCommodityMovements)
+          .set({ balanceAfterMann: nextBalStr })
+          .where(eq(aaratCommodityMovements.id, row.id));
+      }
+    }
+  }
+
+  async hasTransactionReferences(commodityId: string): Promise<boolean> {
+    const [purRows, saleRows, nonOpeningMovs] = await Promise.all([
+      this.db
+        .select({ id: aaratPurchases.id })
+        .from(aaratPurchases)
+        .where(eq(aaratPurchases.commodityId, commodityId))
+        .limit(1),
+      this.db
+        .select({ id: aaratSales.id })
+        .from(aaratSales)
+        .where(eq(aaratSales.commodityId, commodityId))
+        .limit(1),
+      this.db
+        .select({ id: aaratCommodityMovements.id })
+        .from(aaratCommodityMovements)
+        .where(
+          and(
+            eq(aaratCommodityMovements.commodityId, commodityId),
+            sql`${aaratCommodityMovements.type} <> 'Opening'`,
+          ),
+        )
+        .limit(1),
+    ]);
+    return purRows.length > 0 || saleRows.length > 0 || nonOpeningMovs.length > 0;
+  }
+
+  async deleteCommodityAndOpeningMovements(commodityId: string): Promise<void> {
+    await this.db
+      .delete(aaratCommodityMovements)
+      .where(eq(aaratCommodityMovements.commodityId, commodityId));
+    await this.db.delete(aaratCommodities).where(eq(aaratCommodities.id, commodityId));
+  }
+
+  async findMovementByNoForCommodity(
+    commodityId: string,
+    movementNo: string,
+  ): Promise<typeof aaratCommodityMovements.$inferSelect | null> {
+    const normalized = movementNo.trim().toUpperCase();
+    const rows = await this.db
+      .select()
+      .from(aaratCommodityMovements)
+      .where(
+        and(
+          eq(aaratCommodityMovements.commodityId, commodityId),
+          sql`upper(${aaratCommodityMovements.movementNo}) = ${normalized}`,
+        ),
+      )
+      .for('update')
+      .limit(1);
+    return rows[0] ?? null;
+  }
+
+  async updateAdjustmentMovement(
+    movementId: string,
+    commodityId: string,
+    qtyChangeMann: string,
+    partyOrDescription: string,
+  ): Promise<void> {
+    await this.db
+      .update(aaratCommodityMovements)
+      .set({ qtyChangeMann, partyOrDescription })
+      .where(eq(aaratCommodityMovements.id, movementId));
+    await this.resequenceMovements(commodityId);
+  }
+
+  async deleteAdjustmentMovement(movementId: string, commodityId: string): Promise<void> {
+    await this.db
+      .delete(aaratCommodityMovements)
+      .where(eq(aaratCommodityMovements.id, movementId));
+    await this.resequenceMovements(commodityId);
   }
 }
 

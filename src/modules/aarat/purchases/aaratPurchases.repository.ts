@@ -356,6 +356,10 @@ export class DrizzleAaratPurchasesRepository {
     }
     return toHeader(row);
   }
+
+  async deleteById(purchaseId: string): Promise<void> {
+    await this.db.delete(aaratPurchases).where(eq(aaratPurchases.id, purchaseId));
+  }
 }
 
 export const defaultAaratPurchasesRepository = new DrizzleAaratPurchasesRepository();

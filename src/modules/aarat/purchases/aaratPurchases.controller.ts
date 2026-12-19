@@ -78,4 +78,14 @@ export class AaratPurchasesController {
     );
     res.status(200).json(updated);
   };
+
+  remove = async (_req: Request, res: Response): Promise<void> => {
+    const auth = getAuthContext(res);
+    const params = getValidatedParams(res, aaratPurchaseIdParamSchema);
+    const result = await this.service.deleteAaratPurchase(params.id, {
+      userId: auth.userId,
+      userName: auth.user.name,
+    });
+    res.status(200).json(result);
+  };
 }

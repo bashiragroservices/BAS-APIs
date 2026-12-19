@@ -12,7 +12,8 @@ import type {
 export interface SaveAaratSaleHeaderData {
   saleNo: string;
   saleDate: string;
-  customerId: string;
+  isWalkIn: boolean;
+  customerId: string | null;
   customerCode: string;
   customerName: string;
   customerPhone: string;
@@ -24,7 +25,9 @@ export interface SaveAaratSaleHeaderData {
   qtyInMann: string;
   ratePerUnit: string;
   discount: string;
+  shippingFee: string;
   totalAmount: string;
+  advanceApplied: string;
   receivedAmount: string;
   status: DocumentLifecycleStatus;
   dispatchRef: string | null;
@@ -45,6 +48,7 @@ function toHeader(row: typeof aaratSales.$inferSelect): StoredAaratSaleHeader {
     id: row.id,
     saleNo: row.saleNo,
     saleDate: row.saleDate,
+    isWalkIn: row.isWalkIn,
     customerId: row.customerId,
     customerCode: row.customerCode,
     customerName: row.customerName,
@@ -57,7 +61,9 @@ function toHeader(row: typeof aaratSales.$inferSelect): StoredAaratSaleHeader {
     qtyInMann: row.qtyInMann,
     ratePerUnit: row.ratePerUnit,
     discount: row.discount,
+    shippingFee: row.shippingFee,
     totalAmount: row.totalAmount,
+    advanceApplied: row.advanceApplied,
     receivedAmount: row.receivedAmount,
     status: normalizeStatus(row.status),
     dispatchRef: row.dispatchRef,
@@ -260,6 +266,10 @@ export class DrizzleAaratSalesRepository {
       throw new Error('Failed to reverse Aarat sale.');
     }
     return toHeader(row);
+  }
+
+  async deleteById(saleId: string): Promise<void> {
+    await this.db.delete(aaratSales).where(eq(aaratSales.id, saleId));
   }
 }
 

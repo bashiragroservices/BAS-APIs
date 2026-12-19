@@ -1,10 +1,13 @@
 import { ConflictError, NotFoundError } from '../../../core/errors/AppError.js';
 import {
+  addMoney,
   compareDecimal,
+  parseDecimal,
   subMoney,
   toDbMoney,
   toMoneyNumber,
 } from '../../../shared/money/money.js';
+import { DrizzleAaratPurchasesRepository } from '../purchases/aaratPurchases.repository.js';
 import { nextDocumentSequence } from '../../../shared/numbering/sequence.js';
 import {
   deriveInitials,
@@ -109,14 +112,14 @@ export class FarmersService {
     });
   }
 
-  async update(code: string, input: UpdateFarmerInput): Promise<FarmerDto> {
+  async update(code: string, input: UpdateFarmerInput, actorName = 'Owner'): Promise<FarmerDto> {
     return this.repo.withTransaction(async (_tx, txRepo) => {
       const existing = await txRepo.findByCodeForUpdate(code);
       if (!existing) {
         throw new NotFoundError('Farmer not found.');
       }
 
-      const updated = await txRepo.updateMetadata(existing.id, {
+      let updated = await txRepo.updateMetadata(existing.id, {
         name: input.name,
         fatherName: input.fatherName ?? null,
         cnic: input.cnic ?? null,
@@ -126,6 +129,25 @@ export class FarmersService {
         status: input.status,
         notes: input.notes ?? null,
       });
+
+      if (input.openingBalance !== undefined) {
+        const nextOpenStr = toDbMoney(input.openingBalance, 'openingBalance');
+        const deltaOpen = subMoney(nextOpenStr, existing.openingBalance);
+        if (!deltaOpen.isZero()) {
+          const nextCurPayable = addMoney(existing.currentPayable, deltaOpen);
+          if (nextCurPayable.lt(0)) {
+            throw new ConflictError(
+              'Cannot reduce opening balance below settled payments (current payable would become negative).',
+            );
+          }
+          updated = await txRepo.updateOpeningBalance(
+            existing.id,
+            nextOpenStr,
+            toDbMoney(nextCurPayable),
+            actorName,
+          );
+        }
+      }
 
       return toFarmerDto(updated);
     });
@@ -210,6 +232,103 @@ export class FarmersService {
       throw new NotFoundError('Farmer not found.');
     }
     return this.repo.listLedgerEntries(farmer.id, farmer.code);
+  }
+
+  async deleteFarmer(code: string): Promise<{ deletedCode: string }> {
+    return this.repo.withTransaction(async (_tx, txRepo) => {
+      const existing = await txRepo.findByCodeForUpdate(code);
+      if (!existing) throw new NotFoundError('Farmer not found.');
+
+      const hasRefs = await txRepo.hasTransactionReferences(existing.id);
+      if (hasRefs) {
+        throw new ConflictError(
+          `Cannot delete farmer ${existing.code} because Aarat purchases or payments exist. Delete those entries first or set status to Inactive.`,
+        );
+      }
+
+      await txRepo.deleteFarmerAndOpeningEntries(existing.id);
+      return { deletedCode: existing.code };
+    });
+  }
+
+  async updatePayment(
+    code: string,
+    paymentNo: string,
+    input: MakeFarmerPaymentInput,
+  ): Promise<FarmerDto> {
+    const nextAmountStr = toDbMoney(input.amount, 'amount');
+    return this.repo.withTransaction(async (tx, txRepo) => {
+      const farmer = await txRepo.findByCodeForUpdate(code);
+      if (!farmer) throw new NotFoundError('Farmer not found.');
+
+      const payment = await txRepo.findPaymentByNoForUpdate(farmer.id, paymentNo);
+      if (!payment) throw new NotFoundError('Farmer payment not found.');
+
+      const delta = subMoney(nextAmountStr, payment.amount);
+      if (payment.purchaseId) {
+        const purchasesRepo = new DrizzleAaratPurchasesRepository(tx);
+        const purchase = await purchasesRepo.findByIdOrNoForUpdate(payment.purchaseId);
+        if (!purchase) throw new NotFoundError('Linked Aarat purchase not found.');
+        const nextPaid = addMoney(purchase.paidAmount, delta);
+        if (nextPaid.lt(0) || nextPaid.gt(parseDecimal(purchase.netPayable))) {
+          throw new ConflictError(
+            `Updated payment exceeds purchase net payable (PKR ${purchase.netPayable}).`,
+          );
+        }
+        await purchasesRepo.updatePaidAmount(purchase.id, toDbMoney(nextPaid));
+      }
+
+      const nextPayable = subMoney(farmer.currentPayable, delta);
+      if (nextPayable.lt(0)) {
+        throw new ConflictError('Updated payment exceeds current farmer payable balance.');
+      }
+
+      await txRepo.updatePaymentRecord(payment.id, farmer.id, payment, {
+        amount: nextAmountStr,
+        date: input.date,
+        method: input.method,
+        reference: input.reference || payment.paymentNo,
+        notes: input.notes ?? null,
+      });
+
+      const updated = await txRepo.updatePayableAndLastPurchase(
+        farmer.id,
+        toDbMoney(nextPayable),
+        new Date(`${input.date}T12:00:00Z`),
+      );
+      return toFarmerDto(updated);
+    });
+  }
+
+  async deletePayment(code: string, paymentNo: string): Promise<FarmerDto> {
+    return this.repo.withTransaction(async (tx, txRepo) => {
+      const farmer = await txRepo.findByCodeForUpdate(code);
+      if (!farmer) throw new NotFoundError('Farmer not found.');
+
+      const payment = await txRepo.findPaymentByNoForUpdate(farmer.id, paymentNo);
+      if (!payment) throw new NotFoundError('Farmer payment not found.');
+
+      if (payment.purchaseId) {
+        const purchasesRepo = new DrizzleAaratPurchasesRepository(tx);
+        const purchase = await purchasesRepo.findByIdOrNoForUpdate(payment.purchaseId);
+        if (purchase) {
+          const nextPaid = subMoney(purchase.paidAmount, payment.amount);
+          await purchasesRepo.updatePaidAmount(
+            purchase.id,
+            toDbMoney(nextPaid.lt(0) ? 0 : nextPaid),
+          );
+        }
+      }
+
+      const nextPayable = addMoney(farmer.currentPayable, payment.amount);
+      await txRepo.deletePaymentRecord(farmer.id, payment);
+      const updated = await txRepo.updatePayableAndLastPurchase(
+        farmer.id,
+        toDbMoney(nextPayable),
+        new Date(),
+      );
+      return toFarmerDto(updated);
+    });
   }
 }
 

@@ -81,7 +81,7 @@ export interface CreateFarmerKhataRecord {
   farmerId: string;
   entryDate: string;
   referenceNo: string;
-  entryType: 'Opening' | 'Purchase' | 'Payment' | 'Reversal';
+  entryType: 'Opening' | 'Purchase' | 'Payment' | 'Reversal' | 'Adjustment';
   description: string;
   deductions: string;
   debit: string;

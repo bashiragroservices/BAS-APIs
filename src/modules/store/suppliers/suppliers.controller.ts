@@ -4,6 +4,7 @@ import { getValidatedParams, getValidatedQuery } from '../../../core/middleware/
 import { computeOffset, paginationQuerySchema } from '../../../shared/pagination/pagination.js';
 import {
   supplierCodeParamSchema,
+  supplierPaymentIdParamSchema,
   supplierPaymentParamSchema,
   type CreateSupplierInput,
   type MakeSupplierPaymentInput,
@@ -42,9 +43,10 @@ export class SuppliersController {
   };
 
   update = async (req: Request, res: Response): Promise<void> => {
+    const auth = getAuthContext(res);
     const params = getValidatedParams(res, supplierPaymentParamSchema);
     const input = req.body as UpdateSupplierInput;
-    const updated = await this.service.update(params.code, input);
+    const updated = await this.service.update(params.code, input, auth.user.name);
     res.status(200).json(updated);
   };
 
@@ -69,5 +71,24 @@ export class SuppliersController {
     const params = getValidatedParams(res, supplierPaymentParamSchema);
     const entries = await this.service.getLedger(params.code);
     res.status(200).json(entries);
+  };
+
+  remove = async (_req: Request, res: Response): Promise<void> => {
+    const params = getValidatedParams(res, supplierPaymentParamSchema);
+    const result = await this.service.deleteSupplier(params.code);
+    res.status(200).json(result);
+  };
+
+  updatePayment = async (req: Request, res: Response): Promise<void> => {
+    const params = getValidatedParams(res, supplierPaymentIdParamSchema);
+    const input = req.body as MakeSupplierPaymentInput;
+    const updated = await this.service.updatePayment(params.code, params.paymentNo, input);
+    res.status(200).json(updated);
+  };
+
+  deletePayment = async (_req: Request, res: Response): Promise<void> => {
+    const params = getValidatedParams(res, supplierPaymentIdParamSchema);
+    const updated = await this.service.deletePayment(params.code, params.paymentNo);
+    res.status(200).json(updated);
   };
 }

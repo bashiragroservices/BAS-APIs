@@ -42,6 +42,7 @@ export function createStoreSalesRouter(service: SalesService = defaultSalesServi
     validateBody(reverseSaleSchema),
     controller.reverse,
   );
+  router.delete('/:id', validateParams(saleIdParamSchema), controller.remove);
 
   return router;
 }

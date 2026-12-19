@@ -7,7 +7,9 @@ import { CommoditiesController } from './commodities.controller.js';
 import {
   adjustCommoditySchema,
   commodityCodeParamSchema,
+  commodityMovementParamSchema,
   saveCommoditySchema,
+  updateCommodityAdjustmentSchema,
 } from './commodities.schema.js';
 import { defaultCommoditiesService, type CommoditiesService } from './commodities.service.js';
 
@@ -23,6 +25,13 @@ export function createAaratCommoditiesRouter(
   router.post('/', optionalIdempotency, validateBody(saveCommoditySchema), controller.save);
   router.get('/movements', validateQuery(paginationQuerySchema), controller.listAllMovements);
   router.get('/:code', validateParams(commodityCodeParamSchema), controller.getOne);
+  router.put(
+    '/:code',
+    validateParams(commodityCodeParamSchema),
+    validateBody(saveCommoditySchema),
+    controller.updateByCode,
+  );
+  router.delete('/:code', validateParams(commodityCodeParamSchema), controller.remove);
   router.get(
     '/:code/movements',
     validateParams(commodityCodeParamSchema),
@@ -35,6 +44,17 @@ export function createAaratCommoditiesRouter(
     validateParams(commodityCodeParamSchema),
     validateBody(adjustCommoditySchema),
     controller.adjust,
+  );
+  router.put(
+    '/:code/movements/:movementNo',
+    validateParams(commodityMovementParamSchema),
+    validateBody(updateCommodityAdjustmentSchema),
+    controller.updateAdjustment,
+  );
+  router.delete(
+    '/:code/movements/:movementNo',
+    validateParams(commodityMovementParamSchema),
+    controller.deleteAdjustment,
   );
 
   return router;
