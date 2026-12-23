@@ -10,7 +10,10 @@ import {
 import { adjustStockSchema, createProductSchema } from '../../src/modules/store/products/products.schema.js';
 import { savePurchaseSchema } from '../../src/modules/store/purchases/purchases.schema.js';
 import { saveSaleSchema } from '../../src/modules/store/sales/sales.schema.js';
-import { updateSupplierSchema } from '../../src/modules/store/suppliers/suppliers.schema.js';
+import {
+  createSupplierSchema,
+  updateSupplierSchema,
+} from '../../src/modules/store/suppliers/suppliers.schema.js';
 
 describe('Domain Zod validation schemas', () => {
   it('enforces valid Store product & stock adjustment payloads', () => {
@@ -274,5 +277,35 @@ describe('Domain Zod validation schemas', () => {
         ratePerUnit: 4200,
       }).success,
     ).toBe(false);
+  });
+
+  it('supports opening balance vs advance payment selection when creating customers and suppliers', () => {
+    const custAdv = createCustomerSchema.safeParse({
+      name: 'Advance Customer',
+      address: 'Daska',
+      openingBalanceType: 'advance',
+      openingBalance: 15000,
+      openingAaratBalance: 5000,
+      advancePaymentMethod: 'Bank Transfer',
+    });
+    expect(custAdv.success).toBe(true);
+    if (custAdv.success) {
+      expect(custAdv.data.openingBalanceType).toBe('advance');
+      expect(custAdv.data.advancePaymentMethod).toBe('Bank Transfer');
+    }
+
+    const supAdv = createSupplierSchema.safeParse({
+      name: 'Advance Supplier',
+      phone: '0300-5551234',
+      address: 'Lahore',
+      openingBalanceType: 'advance',
+      openingBalance: 40000,
+      advancePaymentMethod: 'Cash',
+    });
+    expect(supAdv.success).toBe(true);
+    if (supAdv.success) {
+      expect(supAdv.data.openingBalanceType).toBe('advance');
+      expect(supAdv.data.advancePaymentMethod).toBe('Cash');
+    }
   });
 });

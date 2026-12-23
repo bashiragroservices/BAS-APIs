@@ -39,7 +39,6 @@ export const storeSuppliers = pgTable(
   },
   (table) => [
     check('store_suppliers_open_non_neg', sql`${table.openingBalance} >= 0`),
-    check('store_suppliers_cur_non_neg', sql`${table.currentBalance} >= 0`),
     check('store_suppliers_status_check', sql`${table.status} IN ('Active', 'Inactive')`),
     index('store_suppliers_name_idx').on(table.name),
   ],

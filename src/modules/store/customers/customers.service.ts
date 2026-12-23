@@ -1,4 +1,4 @@
-import { ConflictError, NotFoundError } from '../../../core/errors/AppError.js';
+import { ConflictError, NotFoundError, ValidationError } from '../../../core/errors/AppError.js';
 import {
   addMoney,
   compareDecimal,
@@ -68,17 +68,35 @@ export class CustomersService {
     return toCustomerDto(found);
   }
 
-  async create(input: CreateCustomerInput, recordedByName: string): Promise<CustomerDto> {
+  async create(
+    input: CreateCustomerInput,
+    actorOrName: string | { userId: string; userName: string },
+  ): Promise<CustomerDto> {
+    const recordedByName = typeof actorOrName === 'string' ? actorOrName : actorOrName.userName;
+    const recordedByUserId = typeof actorOrName === 'string' ? null : actorOrName.userId;
+
     return this.repo.withTransaction(async (txRepo) => {
       const db = txRepo.getDbExecutor();
       const code = await nextDocumentSequence(db, 'CUS', { padLength: 3 });
       const openStoreStr = toDbMoney(input.openingBalance, 'openingBalance');
       const openAaratStr = toDbMoney(input.openingAaratBalance, 'openingAaratBalance');
       const now = new Date();
-      const hasStoreOpening = compareDecimal(openStoreStr, 0) > 0;
-      const hasAaratOpening = compareDecimal(openAaratStr, 0) > 0;
+      const hasStoreAmount = compareDecimal(openStoreStr, 0) > 0;
+      const hasAaratAmount = compareDecimal(openAaratStr, 0) > 0;
+      const isAdvance = input.openingBalanceType === 'advance';
       const openingDate = input.openingDate ?? toIsoDate(now);
       const openingTs = new Date(`${openingDate}T12:00:00Z`);
+
+      const initialStoreBalance = isAdvance
+        ? hasStoreAmount
+          ? toDbMoney(subMoney('0.00', openStoreStr))
+          : '0.00'
+        : openStoreStr;
+      const initialAaratBalance = isAdvance
+        ? hasAaratAmount
+          ? toDbMoney(subMoney('0.00', openAaratStr))
+          : '0.00'
+        : openAaratStr;
 
       const created = await txRepo.create({
         code,
@@ -86,43 +104,105 @@ export class CustomersService {
         name: input.name,
         phone: input.phone,
         address: input.address,
-        openingStoreBalance: openStoreStr,
-        openingAaratBalance: openAaratStr,
-        storeBalance: openStoreStr,
-        aaratBalance: openAaratStr,
-        lastTxDate: hasStoreOpening || hasAaratOpening ? openingTs : null,
+        openingStoreBalance: isAdvance ? '0.00' : openStoreStr,
+        openingAaratBalance: isAdvance ? '0.00' : openAaratStr,
+        storeBalance: initialStoreBalance,
+        aaratBalance: initialAaratBalance,
+        lastTxDate: hasStoreAmount || hasAaratAmount ? openingTs : null,
         status: input.status,
         notes: input.notes ?? null,
       });
 
-      if (hasStoreOpening) {
-        await txRepo.createStoreKhataEntry({
-          customerId: created.id,
-          entryDate: openingDate,
-          referenceNo: code,
-          entryType: 'Opening',
-          description: 'Opening Agriculture Store balance',
-          debit: openStoreStr,
-          credit: '0.00',
-          runningBalance: openStoreStr,
-          method: null,
-          recordedByName,
-        });
+      if (hasStoreAmount) {
+        if (isAdvance) {
+          if (!recordedByUserId) {
+            throw new ValidationError('Authenticated user is required to record advance payments.');
+          }
+          const paymentNo = await nextDocumentSequence(db, 'PAY', { padLength: 4 });
+          await txRepo.createStorePayment({
+            paymentNo,
+            customerId: created.id,
+            saleId: null,
+            paymentDate: openingDate,
+            amount: openStoreStr,
+            method: input.advancePaymentMethod,
+            reference: paymentNo,
+            notes: 'Initial customer advance credit',
+            recordedByUserId,
+            recordedByName,
+          });
+          await txRepo.createStoreKhataEntry({
+            customerId: created.id,
+            entryDate: openingDate,
+            referenceNo: paymentNo,
+            entryType: 'Payment',
+            description: `Initial Store advance payment via ${input.advancePaymentMethod}`,
+            debit: '0.00',
+            credit: openStoreStr,
+            runningBalance: initialStoreBalance,
+            method: input.advancePaymentMethod,
+            recordedByName,
+          });
+        } else {
+          await txRepo.createStoreKhataEntry({
+            customerId: created.id,
+            entryDate: openingDate,
+            referenceNo: code,
+            entryType: 'Opening',
+            description: 'Opening Agriculture Store balance',
+            debit: openStoreStr,
+            credit: '0.00',
+            runningBalance: openStoreStr,
+            method: null,
+            recordedByName,
+          });
+        }
       }
 
-      if (hasAaratOpening) {
-        await txRepo.createAaratKhataEntry({
-          customerId: created.id,
-          entryDate: openingDate,
-          referenceNo: code,
-          entryType: 'Opening',
-          description: 'Opening Aarat Trading balance',
-          debit: openAaratStr,
-          credit: '0.00',
-          runningBalance: openAaratStr,
-          method: null,
-          recordedByName,
-        });
+      if (hasAaratAmount) {
+        if (isAdvance) {
+          if (!recordedByUserId) {
+            throw new ValidationError('Authenticated user is required to record advance payments.');
+          }
+          const paymentNo = await nextDocumentSequence(db, 'PAY', { padLength: 4 });
+          await txRepo.createAaratPayment({
+            paymentNo,
+            customerId: created.id,
+            saleId: null,
+            paymentDate: openingDate,
+            amount: openAaratStr,
+            method: input.advancePaymentMethod,
+            reference: paymentNo,
+            notes: 'Initial customer Aarat advance credit',
+            recordedByUserId,
+            recordedByName,
+          });
+          await txRepo.createAaratKhataEntry({
+            customerId: created.id,
+            entryDate: openingDate,
+            referenceNo: paymentNo,
+            entryType: 'Payment',
+            description: `Initial Aarat advance payment via ${input.advancePaymentMethod}`,
+            debit: '0.00',
+            credit: openAaratStr,
+            runningBalance: initialAaratBalance,
+            method: input.advancePaymentMethod,
+            recordedByName,
+          });
+        } else {
+          await txRepo.createAaratKhataEntry({
+            customerId: created.id,
+            entryDate: openingDate,
+            referenceNo: code,
+            entryType: 'Opening',
+            description: 'Opening Aarat Trading balance',
+            debit: openAaratStr,
+            credit: '0.00',
+            runningBalance: openAaratStr,
+            method: null,
+            recordedByName,
+          });
+        }
       }
 
       return toCustomerDto(created);

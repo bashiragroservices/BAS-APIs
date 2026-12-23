@@ -24,9 +24,11 @@ export const createCustomerSchema = z.object({
   name: z.string().trim().min(2, 'Customer name is required.').max(140),
   phone: optionalCustomerPhoneSchema,
   address: z.string().trim().max(240).optional().default(''),
+  openingBalanceType: z.enum(['opening', 'advance']).default('opening'),
   openingBalance: z.coerce.number().min(0).max(999_999_999).default(0),
   openingAaratBalance: z.coerce.number().min(0).max(999_999_999).optional().default(0),
   openingDate: isoDateSchema.optional(),
+  advancePaymentMethod: paymentMethodSchema.optional().default('Cash'),
   status: entityStatusSchema.default('Active'),
   notes: z.string().trim().max(1000).optional().nullable(),
 });

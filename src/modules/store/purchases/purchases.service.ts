@@ -692,9 +692,6 @@ export class PurchasesService {
       if (!supplier) {
         throw new NotFoundError('Supplier not found.');
       }
-      if (compareDecimal(amountStr, supplier.currentBalance) > 0) {
-        throw new ConflictError('Payment exceeds current supplier payable balance.');
-      }
 
       const paymentNo = await nextDocumentSequence(tx, 'PAY', { padLength: 4 });
       const ref = input.reference || paymentNo;
@@ -792,11 +789,6 @@ export class PurchasesService {
       }
 
       const unpaidAmount = subMoney(header.totalAmount, header.paidAmount);
-      if (compareDecimal(unpaidAmount, supplier.currentBalance) > 0) {
-        throw new ConflictError(
-          `Cannot reverse ${header.purchaseNo}: supplier payable balance is lower than the unpaid invoice amount.`,
-        );
-      }
 
       const todayIso = toIsoDate(new Date());
       for (const item of items) {
@@ -905,11 +897,6 @@ export class PurchasesService {
         }
 
         const unpaidAmount = subMoney(header.totalAmount, header.paidAmount);
-        if (compareDecimal(unpaidAmount, supplier.currentBalance) > 0) {
-          throw new ConflictError(
-            `Cannot delete purchase ${header.purchaseNo}: supplier payable balance is lower than the unpaid invoice portion.`,
-          );
-        }
 
         for (const [code, agg] of aggByCode.entries()) {
           const prod = productByCode.get(code);

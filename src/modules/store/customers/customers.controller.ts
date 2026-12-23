@@ -39,7 +39,10 @@ export class CustomersController {
   create = async (req: Request, res: Response): Promise<void> => {
     const auth = getAuthContext(res);
     const input = req.body as CreateCustomerInput;
-    const created = await this.service.create(input, auth.user.name);
+    const created = await this.service.create(input, {
+      userId: auth.userId,
+      userName: auth.user.name,
+    });
     res.status(201).json(created);
   };
 

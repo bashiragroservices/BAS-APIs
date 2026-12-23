@@ -1,0 +1,1 @@
+ALTER TABLE "store_suppliers" DROP CONSTRAINT "store_suppliers_cur_non_neg";

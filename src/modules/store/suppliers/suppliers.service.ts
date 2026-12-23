@@ -1,4 +1,4 @@
-import { ConflictError, NotFoundError } from '../../../core/errors/AppError.js';
+import { ConflictError, NotFoundError, ValidationError } from '../../../core/errors/AppError.js';
 import {
   addMoney,
   compareDecimal,
@@ -64,43 +64,86 @@ export class SuppliersService {
     return toSupplierDto(found);
   }
 
-  async create(input: CreateSupplierInput, recordedByName: string): Promise<SupplierDto> {
+  async create(
+    input: CreateSupplierInput,
+    actorOrName: string | { userId: string; userName: string },
+  ): Promise<SupplierDto> {
+    const recordedByName = typeof actorOrName === 'string' ? actorOrName : actorOrName.userName;
+    const recordedByUserId = typeof actorOrName === 'string' ? null : actorOrName.userId;
+
     return this.repo.withTransaction(async (txRepo) => {
       const db = txRepo.getDbExecutor();
       const code = await nextDocumentSequence(db, 'SUP', { padLength: 3 });
       const openingStr = toDbMoney(input.openingBalance, 'openingBalance');
       const now = new Date();
-      const hasOpening = compareDecimal(openingStr, 0) > 0;
+      const hasAmount = compareDecimal(openingStr, 0) > 0;
+      const isAdvance = input.openingBalanceType === 'advance';
       const openingDate = input.openingDate ?? toIsoDate(now);
       const openingTs = new Date(`${openingDate}T12:00:00Z`);
+      const initialBalance = isAdvance
+        ? hasAmount
+          ? toDbMoney(subMoney('0.00', openingStr))
+          : '0.00'
+        : openingStr;
 
       const created = await txRepo.create({
         code,
         initials: deriveInitials(input.name),
         name: input.name,
-        contactPerson: input.contactPerson ?? null,
+        contactPerson: input.contactPerson || null,
         phone: input.phone,
         address: input.address,
-        openingBalance: openingStr,
-        currentBalance: openingStr,
-        lastTxDate: hasOpening ? openingTs : null,
+        openingBalance: isAdvance ? '0.00' : openingStr,
+        currentBalance: initialBalance,
+        lastTxDate: hasAmount ? openingTs : null,
         status: input.status,
         notes: input.notes ?? null,
       });
 
-      if (hasOpening) {
-        await txRepo.createKhataEntry({
-          supplierId: created.id,
-          entryDate: openingDate,
-          referenceNo: code,
-          entryType: 'Opening',
-          description: 'Opening payable balance',
-          debit: '0.00',
-          credit: openingStr,
-          runningBalance: openingStr,
-          method: null,
-          recordedByName,
-        });
+      if (hasAmount) {
+        if (isAdvance) {
+          if (!recordedByUserId) {
+            throw new ValidationError('Authenticated user is required to record advance payments.');
+          }
+          const paymentNo = await nextDocumentSequence(db, 'PAY', { padLength: 4 });
+          await txRepo.createPayment({
+            paymentNo,
+            supplierId: created.id,
+            purchaseId: null,
+            paymentDate: openingDate,
+            amount: openingStr,
+            method: input.advancePaymentMethod,
+            reference: paymentNo,
+            notes: 'Initial supplier advance payment',
+            recordedByUserId,
+            recordedByName,
+          });
+          await txRepo.createKhataEntry({
+            supplierId: created.id,
+            entryDate: openingDate,
+            referenceNo: paymentNo,
+            entryType: 'Payment',
+            description: `Initial supplier advance payment via ${input.advancePaymentMethod}`,
+            debit: openingStr,
+            credit: '0.00',
+            runningBalance: initialBalance,
+            method: input.advancePaymentMethod,
+            recordedByName,
+          });
+        } else {
+          await txRepo.createKhataEntry({
+            supplierId: created.id,
+            entryDate: openingDate,
+            referenceNo: code,
+            entryType: 'Opening',
+            description: 'Opening payable balance',
+            debit: '0.00',
+            credit: openingStr,
+            runningBalance: openingStr,
+            method: null,
+            recordedByName,
+          });
+        }
       }
 
       return toSupplierDto(created);
@@ -133,11 +176,6 @@ export class SuppliersService {
         const deltaOpen = subMoney(nextOpenStr, locked.openingBalance);
         if (!deltaOpen.isZero()) {
           const nextCurBal = addMoney(locked.currentBalance, deltaOpen);
-          if (nextCurBal.lt(0)) {
-            throw new ConflictError(
-              `Cannot reduce opening balance below settled payments (current balance would become negative).`,
-            );
-          }
           updated = await txRepo.updateOpeningBalance(
             locked.id,
             nextOpenStr,
@@ -306,9 +344,6 @@ export class SuppliersService {
       }
 
       const nextSupplierBal = subMoney(supplier.currentBalance, delta);
-      if (nextSupplierBal.lt(0)) {
-        throw new ConflictError('Updated payment exceeds current supplier payable balance.');
-      }
 
       await txRepo.updatePaymentRecord(payment.id, supplier.id, payment, {
         amount: nextAmountStr,

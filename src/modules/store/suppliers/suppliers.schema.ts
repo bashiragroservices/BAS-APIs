@@ -15,11 +15,13 @@ export const supplierPaymentParamSchema = z.object({
 
 export const createSupplierSchema = z.object({
   name: z.string().trim().min(2, 'Supplier name is required.').max(140),
-  contactPerson: z.string().trim().max(120).optional().nullable(),
+  contactPerson: z.string().trim().max(120).optional().default(''),
   phone: z.string().trim().min(5, 'Phone number is required.').max(30),
   address: z.string().trim().max(240).optional().default(''),
+  openingBalanceType: z.enum(['payable', 'advance']).default('payable'),
   openingBalance: z.coerce.number().min(0).max(999_999_999).default(0),
   openingDate: isoDateSchema.optional(),
+  advancePaymentMethod: paymentMethodSchema.optional().default('Cash'),
   status: entityStatusSchema.default('Active'),
   notes: z.string().trim().max(1000).optional().nullable(),
 });
