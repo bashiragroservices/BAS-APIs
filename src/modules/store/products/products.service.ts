@@ -8,6 +8,11 @@ import {
   toQtyNumber,
 } from '../../../shared/money/money.js';
 import { nextDocumentSequence } from '../../../shared/numbering/sequence.js';
+import {
+  paginateArray,
+  type PageSizeLimit,
+  type PaginatedResult,
+} from '../../../shared/pagination/pagination.js';
 import { toIsoDate } from '../../../shared/types/common.js';
 import {
   defaultProductsRepository,
@@ -19,7 +24,13 @@ import type {
   UpdateProductInput,
   UpdateStockAdjustmentInput,
 } from './products.schema.js';
-import type { ProductDto, StockMovementDto, StoredProduct } from './products.types.js';
+import type {
+  ProductDto,
+  ProductListSummary,
+  StockMovementDto,
+  StockMovementSummary,
+  StoredProduct,
+} from './products.types.js';
 
 export function toProductDto(row: StoredProduct): ProductDto {
   return {
@@ -45,9 +56,68 @@ export class ProductsService {
     this.repo = repo;
   }
 
-  async listProducts(options?: { search?: string | undefined; limit?: number; offset?: number }): Promise<ProductDto[]> {
+  async listProducts(options?: {
+    search?: string | undefined;
+    limit?: number | undefined;
+    offset?: number | undefined;
+  }): Promise<ProductDto[]> {
     const rows = await this.repo.listProducts(options);
     return rows.map(toProductDto);
+  }
+
+  async listProductsPaginated(options: {
+    page: number;
+    limit: PageSizeLimit;
+    search?: string | undefined;
+    category?: string | undefined;
+    status?: string | undefined;
+    brand?: string | undefined;
+    sortBy?: 'default' | 'name-asc' | 'stock-asc' | 'price-desc' | undefined;
+  }): Promise<PaginatedResult<ProductDto, ProductListSummary>> {
+    const allRows = await this.repo.listProducts();
+    const products = allRows.map(toProductDto);
+
+    const getStockStatus = (p: ProductDto) => {
+      if (p.availableQty <= 0) return 'Out of Stock';
+      if (p.availableQty <= p.minStock) return 'Low Stock';
+      return 'In Stock';
+    };
+
+    const summary: ProductListSummary = {
+      count: products.length,
+      totalValue: products.reduce((s, p) => s + p.availableQty * p.purchasePrice, 0),
+      lowStock: products.filter((p) => getStockStatus(p) === 'Low Stock').length,
+      outOfStock: products.filter((p) => getStockStatus(p) === 'Out of Stock').length,
+      brands: Array.from(new Set(products.map((p) => p.brand))),
+    };
+
+    const q = (options.search ?? '').trim().toLowerCase();
+    const cat = options.category ?? 'all';
+    const stFilter = options.status ?? 'all';
+    const brand = options.brand ?? 'all';
+
+    let filtered = products.filter((p) => {
+      const st = getStockStatus(p);
+      const okQ =
+        !q ||
+        p.name.toLowerCase().includes(q) ||
+        p.brand.toLowerCase().includes(q) ||
+        p.code.toLowerCase().includes(q);
+      const okCat = cat === 'all' || p.category.startsWith(cat);
+      const okSt = stFilter === 'all' || st === stFilter;
+      const okBr = brand === 'all' || p.brand === brand;
+      return okQ && okCat && okSt && okBr;
+    });
+
+    if (options.sortBy === 'name-asc') {
+      filtered = [...filtered].sort((a, b) => a.name.localeCompare(b.name));
+    } else if (options.sortBy === 'stock-asc') {
+      filtered = [...filtered].sort((a, b) => a.availableQty - b.availableQty);
+    } else if (options.sortBy === 'price-desc') {
+      filtered = [...filtered].sort((a, b) => b.salePrice - a.salePrice);
+    }
+
+    return paginateArray(filtered, { page: options.page, limit: options.limit }, summary);
   }
 
   async getByCode(code: string): Promise<ProductDto> {
@@ -60,10 +130,69 @@ export class ProductsService {
 
   async listMovements(options?: {
     productCode?: string | undefined;
-    limit?: number;
-    offset?: number;
+    limit?: number | undefined;
+    offset?: number | undefined;
   }): Promise<StockMovementDto[]> {
     return this.repo.listMovements(options);
+  }
+
+  async listMovementsPaginated(options: {
+    productCode?: string | undefined;
+    page: number;
+    limit: PageSizeLimit;
+    search?: string | undefined;
+    type?: string | undefined;
+    date?: string | undefined;
+    period?: string | undefined;
+  }): Promise<PaginatedResult<StockMovementDto, StockMovementSummary>> {
+    const allMovements = await this.repo.listMovements({ productCode: options.productCode });
+    const monthSet = new Set<string>();
+    allMovements.forEach((m) => {
+      const parts = m.date.trim().split(/\s+/);
+      if (parts.length === 3) monthSet.add(`${parts[1]} ${parts[2]}`);
+    });
+
+    const currentMonthLabel = new Date().toLocaleDateString('en-GB', {
+      month: 'short',
+      year: 'numeric',
+    });
+    const q = (options.search ?? '').trim().toLowerCase();
+    const typeFilter = options.type ?? 'all';
+    const dateFilter = options.date ?? 'all';
+    const periodFilter = options.period ?? 'all';
+
+    const filtered = allMovements.filter((m) => {
+      const okQ =
+        !q ||
+        m.reference.toLowerCase().includes(q) ||
+        m.partyOrDescription.toLowerCase().includes(q);
+      const okType =
+        typeFilter === 'all' ||
+        (typeFilter === 'Opening Stock'
+          ? m.type === 'Opening'
+          : typeFilter === 'Stock Adjustment'
+            ? m.type === 'Adjustment'
+            : m.type === typeFilter);
+      const okDate =
+        dateFilter === 'all' || m.date.toLowerCase().includes(dateFilter.toLowerCase());
+      const okPeriod =
+        periodFilter === 'all' ||
+        (periodFilter === 'month' &&
+          m.date.toLowerCase().includes(currentMonthLabel.toLowerCase())) ||
+        periodFilter === '30d';
+      return okQ && okType && okDate && okPeriod;
+    });
+
+    const totalIn = filtered.reduce((s, m) => s + m.qtyIn, 0);
+    const totalOut = filtered.reduce((s, m) => s + m.qtyOut, 0);
+    const summary: StockMovementSummary = {
+      totalIn,
+      totalOut,
+      netChange: totalIn - totalOut,
+      months: Array.from(monthSet),
+    };
+
+    return paginateArray(filtered, { page: options.page, limit: options.limit }, summary);
   }
 
   async createProduct(

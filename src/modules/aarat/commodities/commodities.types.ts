@@ -12,7 +12,8 @@ export type CommodityMovementType =
   | 'Aarat Sale'
   | 'Adjustment'
   | 'Reversal'
-  | 'Opening';
+  | 'Opening'
+  | 'Payroll';
 
 export interface CommodityDto {
   code: string;
@@ -26,6 +27,21 @@ export interface CommodityDto {
   refSaleRatePerMann: number;
   description?: string;
   status: EntityStatus;
+}
+
+export interface CommodityListSummary {
+  count: number;
+  totalVal: number;
+  totalMann: number;
+  lowCount: number;
+}
+
+export interface CommodityMovementSummary {
+  openTotal: number;
+  inTotal: number;
+  outTotal: number;
+  adjTotal: number;
+  months: string[];
 }
 
 export interface CommodityMovementDto {

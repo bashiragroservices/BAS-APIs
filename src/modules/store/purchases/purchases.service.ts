@@ -20,6 +20,11 @@ import {
   toQtyNumber,
 } from '../../../shared/money/money.js';
 import { nextDocumentSequence } from '../../../shared/numbering/sequence.js';
+import {
+  paginateArray,
+  type PageSizeLimit,
+  type PaginatedResult,
+} from '../../../shared/pagination/pagination.js';
 import { formatDisplayDate, resolveDocumentIsoDate, toIsoDate } from '../../../shared/types/common.js';
 import { DrizzleProductsRepository } from '../products/products.repository.js';
 import type { StoredProduct } from '../products/products.types.js';
@@ -35,6 +40,7 @@ import type {
 } from './purchases.schema.js';
 import type {
   PurchaseItemDto,
+  PurchaseListSummary,
   PurchasePaymentDto,
   PurchaseRecordDto,
   StoredPurchaseHeader,
@@ -99,7 +105,10 @@ export class PurchasesService {
     this.repo = repo;
   }
 
-  async list(options?: { limit?: number; offset?: number }): Promise<PurchaseRecordDto[]> {
+  async list(options?: {
+    limit?: number | undefined;
+    offset?: number | undefined;
+  }): Promise<PurchaseRecordDto[]> {
     const { headers, itemsByPurchaseId, paymentsByPurchaseId } = await this.repo.list(options);
     return headers.map((h) =>
       toPurchaseDto(
@@ -108,6 +117,63 @@ export class PurchasesService {
         paymentsByPurchaseId.get(h.id) ?? [],
       ),
     );
+  }
+
+  async listPaginated(options: {
+    page: number;
+    limit: PageSizeLimit;
+    search?: string | undefined;
+    supplier?: string | undefined;
+    paymentStatus?: string | undefined;
+    status?: string | undefined;
+    sortBy?: 'default' | 'total-desc' | 'remaining-desc' | undefined;
+  }): Promise<PaginatedResult<PurchaseRecordDto, PurchaseListSummary>> {
+    const all = await this.list();
+    const active = all.filter((p) => p.status !== 'Reversed');
+    const totalSum = active.reduce((s, p) => s + p.totalAmount, 0);
+    const paidSum = active.reduce((s, p) => s + p.paidAmount, 0);
+
+    const summary: PurchaseListSummary = {
+      total: totalSum,
+      paid: paidSum,
+      remaining: Math.max(0, totalSum - paidSum),
+      count: all.length,
+      suppliers: Array.from(new Set(all.map((p) => p.supplierName))),
+    };
+
+    const getPayStatus = (p: PurchaseRecordDto) => {
+      const rem = Math.max(0, p.totalAmount - p.paidAmount);
+      if (p.paidAmount === 0) return 'Unpaid';
+      if (rem === 0) return 'Paid';
+      return 'Partially Paid';
+    };
+
+    const q = (options.search ?? '').trim().toLowerCase();
+    const sup = options.supplier ?? 'all';
+    const payFilter = options.paymentStatus ?? 'all';
+    const stFilter = options.status ?? 'all';
+
+    let filtered = all.filter((p) => {
+      const pStatus = getPayStatus(p);
+      const okQ =
+        !q || p.id.toLowerCase().includes(q) || p.supplierName.toLowerCase().includes(q);
+      const okSup = sup === 'all' || p.supplierName === sup;
+      const okPay = payFilter === 'all' || pStatus === payFilter;
+      const okSt =
+        stFilter === 'all' ||
+        (stFilter === 'Cancelled / Reversed' ? p.status === 'Reversed' : p.status === stFilter);
+      return okQ && okSup && okPay && okSt;
+    });
+
+    if (options.sortBy === 'total-desc') {
+      filtered = [...filtered].sort((a, b) => b.totalAmount - a.totalAmount);
+    } else if (options.sortBy === 'remaining-desc') {
+      filtered = [...filtered].sort(
+        (a, b) => b.totalAmount - b.paidAmount - (a.totalAmount - a.paidAmount),
+      );
+    }
+
+    return paginateArray(filtered, { page: options.page, limit: options.limit }, summary);
   }
 
   async getById(idOrNo: string): Promise<PurchaseRecordDto> {

@@ -42,6 +42,14 @@ export interface PurchaseRecordDto {
   payments: PurchasePaymentDto[];
 }
 
+export interface PurchaseListSummary {
+  total: number;
+  paid: number;
+  remaining: number;
+  count: number;
+  suppliers: string[];
+}
+
 export interface StoredPurchaseHeader {
   id: string;
   purchaseNo: string;

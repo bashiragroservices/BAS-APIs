@@ -14,13 +14,28 @@ import type {
   CreateSupplierRecordInput,
   KhataLedgerEntryDto,
   StoredSupplier,
+  SupplierListSummary,
   UpdateSupplierRecordInput,
 } from './suppliers.types.js';
+
+export interface SupplierListOptions {
+  search?: string | undefined;
+  balance?: 'all' | 'outstanding' | 'advance' | 'zero' | undefined;
+  status?: 'all' | 'Active' | 'Inactive' | undefined;
+  date?: string | undefined;
+  limit?: number | undefined;
+  offset?: number | undefined;
+}
 
 export interface SuppliersRepository {
   withTransaction<T>(fn: (txRepo: SuppliersRepository) => Promise<T>): Promise<T>;
   getDbExecutor(): DbExecutor;
-  list(options?: { search?: string | undefined; limit?: number; offset?: number }): Promise<StoredSupplier[]>;
+  list(options?: SupplierListOptions): Promise<StoredSupplier[]>;
+  listPaginated(options: SupplierListOptions): Promise<{
+    rows: StoredSupplier[];
+    total: number;
+    summary: SupplierListSummary;
+  }>;
   findByCodeOrName(codeOrName: string): Promise<StoredSupplier | null>;
   findByCodeForUpdate(code: string): Promise<StoredSupplier | null>;
   findByIdForUpdate(id: string): Promise<StoredSupplier | null>;
@@ -96,28 +111,102 @@ export class DrizzleSuppliersRepository implements SuppliersRepository {
     return withTransaction(async (tx) => fn(new DrizzleSuppliersRepository(tx)));
   }
 
-  async list(options?: { search?: string | undefined; limit?: number; offset?: number }): Promise<StoredSupplier[]> {
-    const limit = Math.min(options?.limit ?? 200, 200);
-    const offset = options?.offset ?? 0;
+  private buildFilterConditions(options?: SupplierListOptions) {
+    const conditions = [];
     const search = options?.search?.trim();
+    const balance = options?.balance ?? 'all';
+    const status = options?.status ?? 'all';
+    const date = options?.date?.trim();
 
+    if (search) {
+      conditions.push(
+        or(
+          ilike(storeSuppliers.code, `%${search}%`),
+          ilike(storeSuppliers.name, `%${search}%`),
+          ilike(storeSuppliers.phone, `%${search}%`),
+          ilike(storeSuppliers.address, `%${search}%`),
+        ),
+      );
+    }
+    if (balance === 'outstanding') {
+      conditions.push(sql`${storeSuppliers.currentBalance} > 0`);
+    } else if (balance === 'advance') {
+      conditions.push(sql`${storeSuppliers.currentBalance} < 0`);
+    } else if (balance === 'zero') {
+      conditions.push(sql`${storeSuppliers.currentBalance} = 0`);
+    }
+    if (status === 'Active' || status === 'Inactive') {
+      conditions.push(eq(storeSuppliers.status, status));
+    }
+    if (date) {
+      conditions.push(
+        sql`to_char(COALESCE(${storeSuppliers.lastTxDate}, ${storeSuppliers.createdAt}) AT TIME ZONE 'UTC', 'YYYY-MM-DD') = ${date}`,
+      );
+    }
+    return conditions;
+  }
+
+  async list(options?: SupplierListOptions): Promise<StoredSupplier[]> {
+    const conditions = this.buildFilterConditions(options);
     const baseQuery = this.db.select().from(storeSuppliers);
-    const filtered = search
-      ? baseQuery.where(
-          or(
-            ilike(storeSuppliers.code, `%${search}%`),
-            ilike(storeSuppliers.name, `%${search}%`),
-            ilike(storeSuppliers.phone, `%${search}%`),
-          ),
-        )
-      : baseQuery;
+    const filtered = conditions.length > 0 ? baseQuery.where(and(...conditions)) : baseQuery;
+    const ordered = filtered.orderBy(desc(storeSuppliers.createdAt));
 
-    const rows = await filtered
-      .orderBy(desc(storeSuppliers.createdAt))
-      .limit(limit)
-      .offset(offset);
-
+    if (options?.limit !== undefined) {
+      const rows = await ordered.limit(options.limit).offset(options.offset ?? 0);
+      return rows.map(toStoredSupplier);
+    }
+    const rows = await ordered;
     return rows.map(toStoredSupplier);
+  }
+
+  async listPaginated(options: SupplierListOptions): Promise<{
+    rows: StoredSupplier[];
+    total: number;
+    summary: SupplierListSummary;
+  }> {
+    const conditions = this.buildFilterConditions(options);
+    const whereClause = conditions.length > 0 ? and(...conditions) : undefined;
+
+    const countQuery = this.db
+      .select({ total: sql<number>`count(*)::int` })
+      .from(storeSuppliers);
+    const summaryQuery = this.db
+      .select({
+        total: sql<number>`count(*)::int`,
+        totalPayables: sql<string>`COALESCE(SUM(GREATEST(0, ${storeSuppliers.currentBalance})), 0)`,
+        totalAdvances: sql<string>`COALESCE(SUM(GREATEST(0, -(${storeSuppliers.currentBalance}))), 0)`,
+        withBalance: sql<number>`COALESCE(SUM(CASE WHEN ${storeSuppliers.currentBalance} > 0 THEN 1 ELSE 0 END), 0)::int`,
+        settled: sql<number>`COALESCE(SUM(CASE WHEN ${storeSuppliers.currentBalance} = 0 THEN 1 ELSE 0 END), 0)::int`,
+      })
+      .from(storeSuppliers);
+
+    const rowsQuery = (
+      whereClause
+        ? this.db.select().from(storeSuppliers).where(whereClause)
+        : this.db.select().from(storeSuppliers)
+    ).orderBy(desc(storeSuppliers.createdAt));
+
+    const [countRows, summaryRows, rawRows] = await Promise.all([
+      whereClause ? countQuery.where(whereClause) : countQuery,
+      summaryQuery,
+      options.limit !== undefined
+        ? rowsQuery.limit(options.limit).offset(options.offset ?? 0)
+        : rowsQuery,
+    ]);
+
+    const sRow = summaryRows[0];
+    return {
+      rows: rawRows.map(toStoredSupplier),
+      total: countRows[0]?.total ?? 0,
+      summary: {
+        total: sRow?.total ?? 0,
+        totalPayables: toMoneyNumber(sRow?.totalPayables ?? '0'),
+        totalAdvances: toMoneyNumber(sRow?.totalAdvances ?? '0'),
+        withBalance: sRow?.withBalance ?? 0,
+        settled: sRow?.settled ?? 0,
+      },
+    };
   }
 
   async findByCodeOrName(codeOrName: string): Promise<StoredSupplier | null> {

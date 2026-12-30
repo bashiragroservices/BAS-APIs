@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { paginationQuerySchema } from '../../../shared/pagination/pagination.js';
 import { isoDateSchema, paymentMethodSchema } from '../../../shared/types/common.js';
 
 export const aaratPurchaseIdParamSchema = z.object({
@@ -20,6 +21,7 @@ export const saveAaratPurchaseSchema = z.object({
   bardanaKg: z.coerce.number().min(0, 'Bardana weight cannot be negative.').max(999_999_999).default(0),
   ratePer40Kg: z.coerce.number().positive('Rate per 40kg must be positive.').max(999_999_999),
   deductions: z.array(aaratDeductionInputSchema).max(50).optional().default([]),
+  adjustAgainstAdvance: z.boolean().optional().default(true),
   paidAmount: z.coerce.number().min(0).max(999_999_999).optional().default(0),
   paymentMethod: paymentMethodSchema.optional().default('Cash'),
   paymentReference: z.string().trim().max(120).optional().default(''),
@@ -43,6 +45,14 @@ export const reverseAaratPurchaseSchema = z
   })
   .optional()
   .default({});
+
+export const listAaratPurchasesQuerySchema = paginationQuerySchema.extend({
+  commodity: z.string().trim().max(140).optional().default('all'),
+  farmer: z.string().trim().max(140).optional().default('all'),
+  paymentStatus: z.string().trim().max(40).optional().default('all'),
+  status: z.string().trim().max(40).optional().default('all'),
+  sortBy: z.enum(['default', 'net-desc', 'rem-desc']).optional().default('default'),
+});
 
 export type SaveAaratPurchaseInput = z.infer<typeof saveAaratPurchaseSchema>;
 export type AaratPurchasePaymentInput = z.infer<typeof aaratPurchasePaymentSchema>;

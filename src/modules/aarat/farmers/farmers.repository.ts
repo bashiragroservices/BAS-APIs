@@ -1,10 +1,13 @@
-import { and, asc, desc, eq, ilike, or, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, ilike, inArray, or, sql } from 'drizzle-orm';
 import { getDb, withTransaction, type DbExecutor } from '../../../core/database/db.js';
 import {
+  aaratFarmerAdvanceItems,
+  aaratFarmerAdvances,
   aaratFarmerKhataEntries,
   aaratFarmerPayments,
   aaratFarmers,
   aaratPurchases,
+  storeSales,
 } from '../../../core/database/schema/index.js';
 import { compareDecimal, parseDecimal, toDbMoney, toMoneyNumber } from '../../../shared/money/money.js';
 import { formatDisplayDate, toIsoDate } from '../../../shared/types/common.js';
@@ -13,7 +16,10 @@ import type {
   CreateFarmerKhataRecord,
   CreateFarmerPaymentRecord,
   CreateFarmerRecordInput,
+  FarmerAdvanceType,
   StoredFarmer,
+  StoredFarmerAdvance,
+  StoredFarmerAdvanceItem,
   UpdateFarmerRecordInput,
 } from './farmers.types.js';
 
@@ -58,9 +64,7 @@ export class DrizzleFarmersRepository {
     return withTransaction(async (tx) => fn(tx, new DrizzleFarmersRepository(tx)));
   }
 
-  async list(options?: { search?: string | undefined; limit?: number; offset?: number }): Promise<StoredFarmer[]> {
-    const limit = Math.min(options?.limit ?? 200, 200);
-    const offset = options?.offset ?? 0;
+  async list(options?: { search?: string | undefined; limit?: number | undefined; offset?: number | undefined }): Promise<StoredFarmer[]> {
     const search = options?.search?.trim();
 
     const base = this.db.select().from(aaratFarmers);
@@ -75,10 +79,11 @@ export class DrizzleFarmersRepository {
         )
       : base;
 
-    const rows = await filtered
-      .orderBy(desc(aaratFarmers.createdAt))
-      .limit(limit)
-      .offset(offset);
+    const ordered = filtered.orderBy(desc(aaratFarmers.createdAt));
+    const rows =
+      options?.limit !== undefined
+        ? await ordered.limit(options.limit).offset(options.offset ?? 0)
+        : await ordered;
     return rows.map(toStoredFarmer);
   }
 
@@ -146,11 +151,79 @@ export class DrizzleFarmersRepository {
   async sumPostedUnpaidPurchases(farmerId: string): Promise<string> {
     const rows = await this.db
       .select({
-        unpaid: sql<string>`COALESCE(SUM(${aaratPurchases.netPayable} - ${aaratPurchases.paidAmount}), '0.00')`,
+        unpaid: sql<string>`COALESCE(SUM(GREATEST(${aaratPurchases.netPayable} - ${aaratPurchases.advanceAdjusted} - ${aaratPurchases.paidAmount}, 0)), '0.00')`,
       })
       .from(aaratPurchases)
       .where(and(eq(aaratPurchases.farmerId, farmerId), eq(aaratPurchases.status, 'Posted')));
     return rows[0]?.unpaid ?? '0.00';
+  }
+
+  async getFarmerSummaries(farmerIds: readonly string[]): Promise<{
+    advanceTotals: Map<string, { cashTotal: number; itemsTotal: number }>;
+    openingTypes: Map<string, 'payable' | 'advance'>;
+  }> {
+    const advanceTotals = new Map<string, { cashTotal: number; itemsTotal: number }>();
+    const openingTypes = new Map<string, 'payable' | 'advance'>();
+    if (farmerIds.length === 0) {
+      return { advanceTotals, openingTypes };
+    }
+
+    const [advRows, saleRows, openRows] = await Promise.all([
+      this.db
+        .select({
+          farmerId: aaratFarmerAdvances.farmerId,
+          cashTotal: sql<string>`COALESCE(SUM(CASE WHEN ${aaratFarmerAdvances.advanceType} <> 'Cash Recovery' THEN ${aaratFarmerAdvances.cashAmount} ELSE 0 END), '0.00')`,
+          itemsTotal: sql<string>`COALESCE(SUM(CASE WHEN ${aaratFarmerAdvances.advanceType} <> 'Cash Recovery' THEN ${aaratFarmerAdvances.itemsAmount} ELSE 0 END), '0.00')`,
+        })
+        .from(aaratFarmerAdvances)
+        .where(inArray(aaratFarmerAdvances.farmerId, [...farmerIds]))
+        .groupBy(aaratFarmerAdvances.farmerId),
+      this.db
+        .select({
+          farmerId: storeSales.farmerId,
+          saleGoodsTotal: sql<string>`COALESCE(SUM(${storeSales.totalAmount} - ${storeSales.cashGiven}), '0.00')`,
+          saleCashTotal: sql<string>`COALESCE(SUM(${storeSales.cashGiven}), '0.00')`,
+        })
+        .from(storeSales)
+        .where(
+          and(
+            inArray(storeSales.farmerId, [...farmerIds]),
+            eq(storeSales.buyerType, 'farmer'),
+            eq(storeSales.status, 'Posted'),
+          ),
+        )
+        .groupBy(storeSales.farmerId),
+      this.db
+        .select({
+          farmerId: aaratFarmerKhataEntries.farmerId,
+          debit: aaratFarmerKhataEntries.debit,
+        })
+        .from(aaratFarmerKhataEntries)
+        .where(
+          and(
+            inArray(aaratFarmerKhataEntries.farmerId, [...farmerIds]),
+            eq(aaratFarmerKhataEntries.entryType, 'Opening'),
+          ),
+        ),
+    ]);
+
+    for (const r of advRows) {
+      advanceTotals.set(r.farmerId, {
+        cashTotal: toMoneyNumber(r.cashTotal),
+        itemsTotal: toMoneyNumber(r.itemsTotal),
+      });
+    }
+    for (const s of saleRows) {
+      if (!s.farmerId) continue;
+      const cur = advanceTotals.get(s.farmerId) ?? { cashTotal: 0, itemsTotal: 0 };
+      cur.cashTotal = Number((cur.cashTotal + toMoneyNumber(s.saleCashTotal)).toFixed(2));
+      cur.itemsTotal = Number((cur.itemsTotal + toMoneyNumber(s.saleGoodsTotal)).toFixed(2));
+      advanceTotals.set(s.farmerId, cur);
+    }
+    for (const r of openRows) {
+      openingTypes.set(r.farmerId, Number(r.debit) > 0 ? 'advance' : 'payable');
+    }
+    return { advanceTotals, openingTypes };
   }
 
   async updatePayableAndLastPurchase(
@@ -183,7 +256,11 @@ export class DrizzleFarmersRepository {
       .select()
       .from(aaratFarmerKhataEntries)
       .where(eq(aaratFarmerKhataEntries.farmerId, farmerId))
-      .orderBy(aaratFarmerKhataEntries.createdAt)
+      .orderBy(
+        asc(aaratFarmerKhataEntries.entryDate),
+        asc(aaratFarmerKhataEntries.createdAt),
+        asc(aaratFarmerKhataEntries.id),
+      )
       .limit(500);
 
     return rows.map((row) => ({
@@ -199,7 +276,10 @@ export class DrizzleFarmersRepository {
         row.entryType === 'Purchase' ||
         row.entryType === 'Payment' ||
         row.entryType === 'Reversal' ||
-        row.entryType === 'Adjustment'
+        row.entryType === 'Adjustment' ||
+        row.entryType === 'Cash Advance' ||
+        row.entryType === 'Items Advance' ||
+        row.entryType === 'Cash Recovery'
           ? row.entryType
           : 'Purchase',
       description: row.description,
@@ -257,12 +337,16 @@ export class DrizzleFarmersRepository {
     await this.resequenceKhataBalances(farmerId);
   }
 
-  async resequenceKhataBalances(farmerId: string): Promise<void> {
+  async resequenceKhataBalances(farmerId: string): Promise<string> {
     const entries = await this.db
       .select()
       .from(aaratFarmerKhataEntries)
       .where(eq(aaratFarmerKhataEntries.farmerId, farmerId))
-      .orderBy(asc(aaratFarmerKhataEntries.createdAt), asc(aaratFarmerKhataEntries.id));
+      .orderBy(
+        asc(aaratFarmerKhataEntries.entryDate),
+        asc(aaratFarmerKhataEntries.createdAt),
+        asc(aaratFarmerKhataEntries.id),
+      );
 
     let running = parseDecimal(0);
     for (const row of entries) {
@@ -275,22 +359,26 @@ export class DrizzleFarmersRepository {
           .where(eq(aaratFarmerKhataEntries.id, row.id));
       }
     }
+    return toDbMoney(running);
+  }
+
+  async deleteKhataEntriesByReference(farmerId: string, referenceNo: string): Promise<void> {
+    await this.db
+      .delete(aaratFarmerKhataEntries)
+      .where(
+        and(
+          eq(aaratFarmerKhataEntries.farmerId, farmerId),
+          eq(aaratFarmerKhataEntries.referenceNo, referenceNo),
+        ),
+      );
   }
 
   async updateOpeningBalance(
     farmerId: string,
     openingBalance: string,
-    currentPayable: string,
+    openingBalanceType: 'payable' | 'advance',
     actorName: string,
   ): Promise<StoredFarmer> {
-    const rows = await this.db
-      .update(aaratFarmers)
-      .set({ openingBalance, currentPayable, updatedAt: new Date() })
-      .where(eq(aaratFarmers.id, farmerId))
-      .returning();
-    const updated = rows[0];
-    if (!updated) throw new Error('Failed to update farmer opening balance.');
-
     const existingOpening = await this.db
       .select()
       .from(aaratFarmerKhataEntries)
@@ -302,6 +390,21 @@ export class DrizzleFarmersRepository {
       )
       .limit(1);
 
+    const farmerRows = await this.db
+      .select()
+      .from(aaratFarmers)
+      .where(eq(aaratFarmers.id, farmerId))
+      .limit(1);
+    const existingFarmer = farmerRows[0];
+    if (!existingFarmer) throw new Error('Farmer not found.');
+
+    const debitVal = openingBalanceType === 'advance' ? openingBalance : '0.00';
+    const creditVal = openingBalanceType === 'payable' ? openingBalance : '0.00';
+    const descText =
+      openingBalanceType === 'advance'
+        ? 'Opening farmer advance receivable (prior cash/items)'
+        : 'Opening brought forward farmer payable';
+
     if (existingOpening[0]) {
       if (compareDecimal(openingBalance, 0) === 0) {
         await this.db
@@ -310,31 +413,38 @@ export class DrizzleFarmersRepository {
       } else {
         await this.db
           .update(aaratFarmerKhataEntries)
-          .set({ credit: openingBalance, debit: '0.00' })
+          .set({ debit: debitVal, credit: creditVal, description: descText })
           .where(eq(aaratFarmerKhataEntries.id, existingOpening[0].id));
       }
     } else if (compareDecimal(openingBalance, 0) > 0) {
       await this.db.insert(aaratFarmerKhataEntries).values({
         farmerId,
-        entryDate: toIsoDate(updated.createdAt),
-        referenceNo: updated.code,
+        entryDate: toIsoDate(existingFarmer.createdAt),
+        referenceNo: existingFarmer.code,
         entryType: 'Opening',
-        description: 'Opening brought forward farmer payable',
+        description: descText,
         deductions: '0.00',
-        debit: '0.00',
-        credit: openingBalance,
-        runningBalance: openingBalance,
+        debit: debitVal,
+        credit: creditVal,
+        runningBalance: openingBalanceType === 'advance' ? toDbMoney(parseDecimal(openingBalance).neg()) : openingBalance,
         method: null,
         recordedByName: actorName,
       });
     }
 
-    await this.resequenceKhataBalances(farmerId);
+    const finalBal = await this.resequenceKhataBalances(farmerId);
+    const rows = await this.db
+      .update(aaratFarmers)
+      .set({ openingBalance, currentPayable: finalBal, updatedAt: new Date() })
+      .where(eq(aaratFarmers.id, farmerId))
+      .returning();
+    const updated = rows[0];
+    if (!updated) throw new Error('Failed to update farmer opening balance.');
     return toStoredFarmer(updated);
   }
 
   async hasTransactionReferences(farmerId: string): Promise<boolean> {
-    const [purRows, payRows] = await Promise.all([
+    const [purRows, payRows, advRows, saleRows] = await Promise.all([
       this.db
         .select({ id: aaratPurchases.id })
         .from(aaratPurchases)
@@ -345,8 +455,202 @@ export class DrizzleFarmersRepository {
         .from(aaratFarmerPayments)
         .where(eq(aaratFarmerPayments.farmerId, farmerId))
         .limit(1),
+      this.db
+        .select({ id: aaratFarmerAdvances.id })
+        .from(aaratFarmerAdvances)
+        .where(eq(aaratFarmerAdvances.farmerId, farmerId))
+        .limit(1),
+      this.db
+        .select({ id: storeSales.id })
+        .from(storeSales)
+        .where(eq(storeSales.farmerId, farmerId))
+        .limit(1),
     ]);
-    return purRows.length > 0 || payRows.length > 0;
+    return purRows.length > 0 || payRows.length > 0 || advRows.length > 0 || saleRows.length > 0;
+  }
+
+  async listAdvances(farmerId?: string): Promise<{
+    advances: StoredFarmerAdvance[];
+    itemsByAdvanceId: Map<string, StoredFarmerAdvanceItem[]>;
+    farmersById: Map<string, { code: string; name: string }>;
+  }> {
+    const baseQuery = this.db.select().from(aaratFarmerAdvances);
+    const advRows = await (farmerId
+      ? baseQuery.where(eq(aaratFarmerAdvances.farmerId, farmerId))
+      : baseQuery
+    )
+      .orderBy(desc(aaratFarmerAdvances.advanceDate), desc(aaratFarmerAdvances.createdAt))
+      .limit(300);
+
+    const advances: StoredFarmerAdvance[] = advRows.map((r) => ({
+      ...r,
+      advanceType: r.advanceType as FarmerAdvanceType,
+    }));
+
+    const itemsByAdvanceId = new Map<string, StoredFarmerAdvanceItem[]>();
+    const farmersById = new Map<string, { code: string; name: string }>();
+    if (advances.length === 0) {
+      return { advances, itemsByAdvanceId, farmersById };
+    }
+
+    const advIds = advances.map((a) => a.id);
+    const frmIds = [...new Set(advances.map((a) => a.farmerId))];
+
+    const [itemRows, farmerRows] = await Promise.all([
+      this.db
+        .select()
+        .from(aaratFarmerAdvanceItems)
+        .where(inArray(aaratFarmerAdvanceItems.advanceId, advIds)),
+      this.db
+        .select({ id: aaratFarmers.id, code: aaratFarmers.code, name: aaratFarmers.name })
+        .from(aaratFarmers)
+        .where(inArray(aaratFarmers.id, frmIds)),
+    ]);
+
+    for (const item of itemRows) {
+      const list = itemsByAdvanceId.get(item.advanceId) ?? [];
+      list.push({
+        ...item,
+        source: item.source === 'manual' ? 'manual' : 'store',
+      });
+      itemsByAdvanceId.set(item.advanceId, list);
+    }
+    for (const f of farmerRows) {
+      farmersById.set(f.id, { code: f.code, name: f.name });
+    }
+    return { advances, itemsByAdvanceId, farmersById };
+  }
+
+  async findAdvanceByNoForUpdate(advanceNo: string): Promise<{
+    advance: StoredFarmerAdvance;
+    items: StoredFarmerAdvanceItem[];
+  } | null> {
+    const normalized = advanceNo.trim().toUpperCase();
+    const rows = await this.db
+      .select()
+      .from(aaratFarmerAdvances)
+      .where(sql`upper(${aaratFarmerAdvances.advanceNo}) = ${normalized}`)
+      .for('update')
+      .limit(1);
+    const row = rows[0];
+    if (!row) return null;
+
+    const itemRows = await this.db
+      .select()
+      .from(aaratFarmerAdvanceItems)
+      .where(eq(aaratFarmerAdvanceItems.advanceId, row.id));
+
+    return {
+      advance: { ...row, advanceType: row.advanceType as FarmerAdvanceType },
+      items: itemRows.map((i) => ({ ...i, source: i.source === 'manual' ? 'manual' : 'store' })),
+    };
+  }
+
+  async createAdvanceRecord(
+    header: {
+      advanceNo: string;
+      farmerId: string;
+      advanceDate: string;
+      advanceType: FarmerAdvanceType;
+      seasonLabel: string;
+      cashAmount: string;
+      itemsAmount: string;
+      totalAmount: string;
+      paymentMethod: string | null;
+      reference: string;
+      notes: string | null;
+      recordedByUserId: string;
+      recordedByName: string;
+    },
+    items: Array<{
+      source: 'store' | 'manual';
+      productId: string | null;
+      productCode: string;
+      itemName: string;
+      category: string;
+      packing: string;
+      unit: string;
+      qty: string;
+      unitRate: string;
+      lineTotal: string;
+    }>,
+  ): Promise<{ advance: StoredFarmerAdvance; items: StoredFarmerAdvanceItem[] }> {
+    const [inserted] = await this.db.insert(aaratFarmerAdvances).values(header).returning();
+    if (!inserted) throw new Error('Failed to insert farmer advance.');
+
+    const insertedItems =
+      items.length > 0
+        ? await this.db
+            .insert(aaratFarmerAdvanceItems)
+            .values(items.map((item) => ({ ...item, advanceId: inserted.id })))
+            .returning()
+        : [];
+
+    return {
+      advance: { ...inserted, advanceType: inserted.advanceType as FarmerAdvanceType },
+      items: insertedItems.map((i) => ({
+        ...i,
+        source: i.source === 'manual' ? 'manual' : 'store',
+      })),
+    };
+  }
+
+  async replaceAdvanceRecord(
+    advanceId: string,
+    header: {
+      advanceDate: string;
+      advanceType: FarmerAdvanceType;
+      seasonLabel: string;
+      cashAmount: string;
+      itemsAmount: string;
+      totalAmount: string;
+      paymentMethod: string | null;
+      reference: string;
+      notes: string | null;
+    },
+    items: Array<{
+      source: 'store' | 'manual';
+      productId: string | null;
+      productCode: string;
+      itemName: string;
+      category: string;
+      packing: string;
+      unit: string;
+      qty: string;
+      unitRate: string;
+      lineTotal: string;
+    }>,
+  ): Promise<{ advance: StoredFarmerAdvance; items: StoredFarmerAdvanceItem[] }> {
+    const [updated] = await this.db
+      .update(aaratFarmerAdvances)
+      .set({ ...header, updatedAt: new Date() })
+      .where(eq(aaratFarmerAdvances.id, advanceId))
+      .returning();
+    if (!updated) throw new Error('Failed to update farmer advance.');
+
+    await this.db
+      .delete(aaratFarmerAdvanceItems)
+      .where(eq(aaratFarmerAdvanceItems.advanceId, advanceId));
+
+    const insertedItems =
+      items.length > 0
+        ? await this.db
+            .insert(aaratFarmerAdvanceItems)
+            .values(items.map((item) => ({ ...item, advanceId })))
+            .returning()
+        : [];
+
+    return {
+      advance: { ...updated, advanceType: updated.advanceType as FarmerAdvanceType },
+      items: insertedItems.map((i) => ({
+        ...i,
+        source: i.source === 'manual' ? 'manual' : 'store',
+      })),
+    };
+  }
+
+  async deleteAdvanceRecord(advanceId: string): Promise<void> {
+    await this.db.delete(aaratFarmerAdvances).where(eq(aaratFarmerAdvances.id, advanceId));
   }
 
   async deleteFarmerAndOpeningEntries(farmerId: string): Promise<void> {

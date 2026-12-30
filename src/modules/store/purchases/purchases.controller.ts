@@ -1,8 +1,9 @@
 import type { Request, Response } from 'express';
 import { getAuthContext } from '../../../core/auth/auth.middleware.js';
 import { getValidatedParams, getValidatedQuery } from '../../../core/middleware/validate.js';
-import { computeOffset, paginationQuerySchema } from '../../../shared/pagination/pagination.js';
+import { resolvePaginationParams } from '../../../shared/pagination/pagination.js';
 import {
+  listPurchasesQuerySchema,
   purchaseIdParamSchema,
   type PurchasePaymentInput,
   type ReversePurchaseInput,
@@ -18,10 +19,24 @@ export class PurchasesController {
   }
 
   list = async (_req: Request, res: Response): Promise<void> => {
-    const query = getValidatedQuery(res, paginationQuerySchema);
+    const query = getValidatedQuery(res, listPurchasesQuerySchema);
+    const p = resolvePaginationParams(query);
+    if (p.paginated) {
+      const result = await this.service.listPaginated({
+        page: p.page,
+        limit: p.limit ?? 10,
+        search: query.search,
+        supplier: query.supplier,
+        paymentStatus: query.paymentStatus,
+        status: query.status,
+        sortBy: query.sortBy,
+      });
+      res.status(200).json(result);
+      return;
+    }
     const items = await this.service.list({
-      limit: query.limit,
-      offset: computeOffset(query.page, query.limit),
+      limit: p.numericLimit,
+      offset: p.offset,
     });
     res.status(200).json(items);
   };

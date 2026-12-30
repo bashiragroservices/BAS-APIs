@@ -2,9 +2,9 @@ import { Router } from 'express';
 import { requireAuth } from '../../../core/auth/auth.middleware.js';
 import { optionalIdempotency } from '../../../core/middleware/idempotency.js';
 import { validateBody, validateParams, validateQuery } from '../../../core/middleware/validate.js';
-import { paginationQuerySchema } from '../../../shared/pagination/pagination.js';
 import { PurchasesController } from './purchases.controller.js';
 import {
+  listPurchasesQuerySchema,
   purchaseIdParamSchema,
   purchasePaymentSchema,
   reversePurchaseSchema,
@@ -20,7 +20,7 @@ export function createStorePurchasesRouter(
 
   router.use(requireAuth);
 
-  router.get('/', validateQuery(paginationQuerySchema), controller.list);
+  router.get('/', validateQuery(listPurchasesQuerySchema), controller.list);
   router.post('/', optionalIdempotency, validateBody(savePurchaseSchema), controller.create);
   router.get('/:id', validateParams(purchaseIdParamSchema), controller.getOne);
   router.put(

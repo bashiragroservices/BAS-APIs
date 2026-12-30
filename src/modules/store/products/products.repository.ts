@@ -1,6 +1,7 @@
 import { and, asc, desc, eq, ilike, inArray, or, sql } from 'drizzle-orm';
 import { getDb, withTransaction, type DbExecutor } from '../../../core/database/db.js';
 import {
+  aaratFarmerAdvanceItems,
   storeProducts,
   storePurchaseItems,
   storeSaleItems,
@@ -21,7 +22,7 @@ import type {
 export interface ProductsRepository {
   withTransaction<T>(fn: (txRepo: ProductsRepository) => Promise<T>): Promise<T>;
   getDbExecutor(): DbExecutor;
-  listProducts(options?: { search?: string | undefined; limit?: number; offset?: number }): Promise<StoredProduct[]>;
+  listProducts(options?: { search?: string | undefined; limit?: number | undefined; offset?: number | undefined }): Promise<StoredProduct[]>;
   findByCode(code: string): Promise<StoredProduct | null>;
   findByCodeForUpdate(code: string): Promise<StoredProduct | null>;
   findByCodesForUpdate(codes: readonly string[]): Promise<StoredProduct[]>;
@@ -33,7 +34,7 @@ export interface ProductsRepository {
     purchasePrice: string,
   ): Promise<StoredProduct>;
   toggleStatus(id: string, nextStatus: 'Active' | 'Inactive'): Promise<StoredProduct>;
-  listMovements(options?: { productCode?: string | undefined; limit?: number; offset?: number }): Promise<StockMovementDto[]>;
+  listMovements(options?: { productCode?: string | undefined; limit?: number | undefined; offset?: number | undefined }): Promise<StockMovementDto[]>;
   createMovement(input: CreateStockMovementInput): Promise<void>;
   hasTransactionReferences(productId: string): Promise<boolean>;
   deleteProductAndOpeningMovements(productId: string): Promise<void>;
@@ -68,7 +69,11 @@ function normalizeMovementType(raw: string): StockMovementType {
     raw === 'Sale' ||
     raw === 'Adjustment' ||
     raw === 'Reversal' ||
-    raw === 'Opening'
+    raw === 'Opening' ||
+    raw === 'Payroll' ||
+    raw === 'Aarat Advance' ||
+    raw === 'Branch Dispatch' ||
+    raw === 'Branch Return'
   ) {
     return raw;
   }
@@ -116,9 +121,7 @@ export class DrizzleProductsRepository implements ProductsRepository {
     return withTransaction(async (tx) => fn(new DrizzleProductsRepository(tx)));
   }
 
-  async listProducts(options?: { search?: string | undefined; limit?: number; offset?: number }): Promise<StoredProduct[]> {
-    const limit = Math.min(options?.limit ?? 200, 200);
-    const offset = options?.offset ?? 0;
+  async listProducts(options?: { search?: string | undefined; limit?: number | undefined; offset?: number | undefined }): Promise<StoredProduct[]> {
     const search = options?.search?.trim();
 
     const base = this.db.select().from(storeProducts);
@@ -132,10 +135,11 @@ export class DrizzleProductsRepository implements ProductsRepository {
         )
       : base;
 
-    const rows = await filtered
-      .orderBy(desc(storeProducts.createdAt))
-      .limit(limit)
-      .offset(offset);
+    const ordered = filtered.orderBy(desc(storeProducts.createdAt));
+    const rows =
+      options?.limit !== undefined
+        ? await ordered.limit(options.limit).offset(options.offset ?? 0)
+        : await ordered;
     return rows.map(toStoredProduct);
   }
 
@@ -263,11 +267,9 @@ export class DrizzleProductsRepository implements ProductsRepository {
 
   async listMovements(options?: {
     productCode?: string | undefined;
-    limit?: number;
-    offset?: number;
+    limit?: number | undefined;
+    offset?: number | undefined;
   }): Promise<StockMovementDto[]> {
-    const limit = Math.min(options?.limit ?? 200, 500);
-    const offset = options?.offset ?? 0;
     const code = options?.productCode?.trim().toUpperCase();
 
     const base = this.db.select().from(storeStockMovements);
@@ -275,10 +277,11 @@ export class DrizzleProductsRepository implements ProductsRepository {
       ? base.where(sql`upper(${storeStockMovements.productCode}) = ${code}`)
       : base;
 
-    const rows = await filtered
-      .orderBy(desc(storeStockMovements.createdAt))
-      .limit(limit)
-      .offset(offset);
+    const ordered = filtered.orderBy(desc(storeStockMovements.createdAt));
+    const rows =
+      options?.limit !== undefined
+        ? await ordered.limit(options.limit).offset(options.offset ?? 0)
+        : await ordered;
 
     return rows.map((row) => ({
       id: row.movementNo,
@@ -360,7 +363,7 @@ export class DrizzleProductsRepository implements ProductsRepository {
   }
 
   async hasTransactionReferences(productId: string): Promise<boolean> {
-    const [purRows, saleRows, nonOpeningMovs] = await Promise.all([
+    const [purRows, saleRows, advRows, nonOpeningMovs] = await Promise.all([
       this.db
         .select({ id: storePurchaseItems.id })
         .from(storePurchaseItems)
@@ -370,6 +373,11 @@ export class DrizzleProductsRepository implements ProductsRepository {
         .select({ id: storeSaleItems.id })
         .from(storeSaleItems)
         .where(eq(storeSaleItems.productId, productId))
+        .limit(1),
+      this.db
+        .select({ id: aaratFarmerAdvanceItems.id })
+        .from(aaratFarmerAdvanceItems)
+        .where(eq(aaratFarmerAdvanceItems.productId, productId))
         .limit(1),
       this.db
         .select({ id: storeStockMovements.id })
@@ -382,7 +390,9 @@ export class DrizzleProductsRepository implements ProductsRepository {
         )
         .limit(1),
     ]);
-    return purRows.length > 0 || saleRows.length > 0 || nonOpeningMovs.length > 0;
+    return (
+      purRows.length > 0 || saleRows.length > 0 || advRows.length > 0 || nonOpeningMovs.length > 0
+    );
   }
 
   async deleteProductAndOpeningMovements(productId: string): Promise<void> {

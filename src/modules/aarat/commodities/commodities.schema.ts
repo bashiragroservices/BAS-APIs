@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { entityStatusSchema } from '../../../shared/types/common.js';
+import { paginationQuerySchema } from '../../../shared/pagination/pagination.js';
 
 export const commodityCategorySchema = z.enum([
   'Rice / Paddy',
@@ -41,6 +42,17 @@ export const commodityMovementParamSchema = z.object({
 export const updateCommodityAdjustmentSchema = z.object({
   qtyMann: z.coerce.number().positive('Reduction quantity must be greater than zero.').max(999_999_999),
   reason: z.string().trim().min(2, 'Adjustment reason is required.').max(240),
+});
+
+export const listCommoditiesQuerySchema = paginationQuerySchema.extend({
+  category: z.string().trim().max(60).optional().default('all'),
+  status: z.string().trim().max(40).optional().default('all'),
+  sortBy: z.enum(['default', 'name-asc', 'stock-asc', 'value-desc']).optional().default('default'),
+});
+
+export const listCommodityMovementsQuerySchema = paginationQuerySchema.extend({
+  type: z.string().trim().max(40).optional().default('all'),
+  date: z.string().trim().max(40).optional().default('all'),
 });
 
 export type SaveCommodityInput = z.infer<typeof saveCommoditySchema>;

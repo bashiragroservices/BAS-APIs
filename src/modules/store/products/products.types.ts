@@ -12,7 +12,11 @@ export type StockMovementType =
   | 'Sale'
   | 'Adjustment'
   | 'Reversal'
-  | 'Opening';
+  | 'Opening'
+  | 'Payroll'
+  | 'Aarat Advance'
+  | 'Branch Dispatch'
+  | 'Branch Return';
 
 export interface ProductDto {
   id: string;
@@ -27,6 +31,21 @@ export interface ProductDto {
   purchasePrice: number;
   salePrice: number;
   status: EntityStatus;
+}
+
+export interface ProductListSummary {
+  count: number;
+  totalValue: number;
+  lowStock: number;
+  outOfStock: number;
+  brands: string[];
+}
+
+export interface StockMovementSummary {
+  totalIn: number;
+  totalOut: number;
+  netChange: number;
+  months: string[];
 }
 
 export interface StockMovementDto {

@@ -32,6 +32,7 @@ export interface SaveAaratPurchaseHeaderData {
   grossAmount: string;
   totalDeductions: string;
   netPayable: string;
+  advanceAdjusted: string;
   paidAmount: string;
   status: DocumentLifecycleStatus;
   vehicleRef: string | null;
@@ -75,6 +76,7 @@ function toHeader(row: typeof aaratPurchases.$inferSelect): StoredAaratPurchaseH
     grossAmount: row.grossAmount,
     totalDeductions: row.totalDeductions,
     netPayable: row.netPayable,
+    advanceAdjusted: row.advanceAdjusted,
     paidAmount: row.paidAmount,
     status: normalizeStatus(row.status),
     vehicleRef: row.vehicleRef,
@@ -131,20 +133,20 @@ export class DrizzleAaratPurchasesRepository {
     return withTransaction(async (tx) => fn(tx, new DrizzleAaratPurchasesRepository(tx)));
   }
 
-  async list(options?: { limit?: number; offset?: number }): Promise<{
+  async list(options?: { limit?: number | undefined; offset?: number | undefined }): Promise<{
     headers: StoredAaratPurchaseHeader[];
     deductionsByPurchaseId: Map<string, StoredAaratDeduction[]>;
     paymentsByPurchaseId: Map<string, StoredAaratFarmerPayment[]>;
   }> {
-    const limit = Math.min(options?.limit ?? 100, 200);
-    const offset = options?.offset ?? 0;
-
-    const headerRows = await this.db
+    const baseQuery = this.db
       .select()
       .from(aaratPurchases)
-      .orderBy(desc(aaratPurchases.purchaseDate), desc(aaratPurchases.createdAt))
-      .limit(limit)
-      .offset(offset);
+      .orderBy(desc(aaratPurchases.purchaseDate), desc(aaratPurchases.createdAt));
+
+    const headerRows =
+      options?.limit !== undefined
+        ? await baseQuery.limit(options.limit).offset(options.offset ?? 0)
+        : await baseQuery;
 
     const headers = headerRows.map(toHeader);
     const ids = headers.map((h) => h.id);

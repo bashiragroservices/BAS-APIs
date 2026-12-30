@@ -2,11 +2,12 @@ import { Router } from 'express';
 import { requireAuth } from '../../../core/auth/auth.middleware.js';
 import { optionalIdempotency } from '../../../core/middleware/idempotency.js';
 import { validateBody, validateParams, validateQuery } from '../../../core/middleware/validate.js';
-import { paginationQuerySchema } from '../../../shared/pagination/pagination.js';
 import { ProductsController } from './products.controller.js';
 import {
   adjustStockSchema,
   createProductSchema,
+  listProductMovementsQuerySchema,
+  listProductsQuerySchema,
   productCodeParamSchema,
   productMovementParamSchema,
   updateProductSchema,
@@ -22,7 +23,7 @@ export function createStoreStockRouter(
 
   router.use(requireAuth);
 
-  router.get('/products', validateQuery(paginationQuerySchema), controller.listProducts);
+  router.get('/products', validateQuery(listProductsQuerySchema), controller.listProducts);
   router.post(
     '/products',
     optionalIdempotency,
@@ -34,7 +35,7 @@ export function createStoreStockRouter(
   router.get(
     '/products/:code/movements',
     validateParams(productCodeParamSchema),
-    validateQuery(paginationQuerySchema),
+    validateQuery(listProductMovementsQuerySchema),
     controller.listProductMovements,
   );
   router.post(
@@ -65,7 +66,7 @@ export function createStoreStockRouter(
     validateParams(productMovementParamSchema),
     controller.deleteAdjustment,
   );
-  router.get('/movements', validateQuery(paginationQuerySchema), controller.listAllMovements);
+  router.get('/movements', validateQuery(listProductMovementsQuerySchema), controller.listAllMovements);
 
   return router;
 }

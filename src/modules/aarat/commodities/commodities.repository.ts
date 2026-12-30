@@ -5,6 +5,7 @@ import {
   aaratCommodityMovements,
   aaratPurchases,
   aaratSales,
+  storeSaleItems,
 } from '../../../core/database/schema/index.js';
 import { parseDecimal, toDbMann, toMannNumber } from '../../../shared/money/money.js';
 import { formatDisplayDate } from '../../../shared/types/common.js';
@@ -36,7 +37,8 @@ function normalizeMovementType(raw: string): CommodityMovementType {
     raw === 'Aarat Sale' ||
     raw === 'Adjustment' ||
     raw === 'Reversal' ||
-    raw === 'Opening'
+    raw === 'Opening' ||
+    raw === 'Payroll'
   ) {
     return raw;
   }
@@ -82,9 +84,7 @@ export class DrizzleCommoditiesRepository {
     return withTransaction(async (tx) => fn(tx, new DrizzleCommoditiesRepository(tx)));
   }
 
-  async list(options?: { search?: string | undefined; limit?: number; offset?: number }): Promise<StoredCommodity[]> {
-    const limit = Math.min(options?.limit ?? 200, 200);
-    const offset = options?.offset ?? 0;
+  async list(options?: { search?: string | undefined; limit?: number | undefined; offset?: number | undefined }): Promise<StoredCommodity[]> {
     const search = options?.search?.trim();
 
     const base = this.db.select().from(aaratCommodities);
@@ -98,10 +98,11 @@ export class DrizzleCommoditiesRepository {
         )
       : base;
 
-    const rows = await filtered
-      .orderBy(desc(aaratCommodities.createdAt))
-      .limit(limit)
-      .offset(offset);
+    const ordered = filtered.orderBy(desc(aaratCommodities.createdAt));
+    const rows =
+      options?.limit !== undefined
+        ? await ordered.limit(options.limit).offset(options.offset ?? 0)
+        : await ordered;
     return rows.map(toStoredCommodity);
   }
 
@@ -177,11 +178,9 @@ export class DrizzleCommoditiesRepository {
 
   async listMovements(options?: {
     commodityCode?: string | undefined;
-    limit?: number;
-    offset?: number;
+    limit?: number | undefined;
+    offset?: number | undefined;
   }): Promise<CommodityMovementDto[]> {
-    const limit = Math.min(options?.limit ?? 200, 500);
-    const offset = options?.offset ?? 0;
     const code = options?.commodityCode?.trim().toUpperCase();
 
     const base = this.db.select().from(aaratCommodityMovements);
@@ -189,10 +188,11 @@ export class DrizzleCommoditiesRepository {
       ? base.where(sql`upper(${aaratCommodityMovements.commodityCode}) = ${code}`)
       : base;
 
-    const rows = await filtered
-      .orderBy(desc(aaratCommodityMovements.createdAt))
-      .limit(limit)
-      .offset(offset);
+    const ordered = filtered.orderBy(desc(aaratCommodityMovements.createdAt));
+    const rows =
+      options?.limit !== undefined
+        ? await ordered.limit(options.limit).offset(options.offset ?? 0)
+        : await ordered;
 
     return rows.map((row) => ({
       id: row.movementNo,
@@ -261,7 +261,7 @@ export class DrizzleCommoditiesRepository {
   }
 
   async hasTransactionReferences(commodityId: string): Promise<boolean> {
-    const [purRows, saleRows, nonOpeningMovs] = await Promise.all([
+    const [purRows, saleRows, unifiedSaleRows, nonOpeningMovs] = await Promise.all([
       this.db
         .select({ id: aaratPurchases.id })
         .from(aaratPurchases)
@@ -271,6 +271,11 @@ export class DrizzleCommoditiesRepository {
         .select({ id: aaratSales.id })
         .from(aaratSales)
         .where(eq(aaratSales.commodityId, commodityId))
+        .limit(1),
+      this.db
+        .select({ id: storeSaleItems.id })
+        .from(storeSaleItems)
+        .where(eq(storeSaleItems.commodityId, commodityId))
         .limit(1),
       this.db
         .select({ id: aaratCommodityMovements.id })
@@ -283,7 +288,12 @@ export class DrizzleCommoditiesRepository {
         )
         .limit(1),
     ]);
-    return purRows.length > 0 || saleRows.length > 0 || nonOpeningMovs.length > 0;
+    return (
+      purRows.length > 0 ||
+      saleRows.length > 0 ||
+      unifiedSaleRows.length > 0 ||
+      nonOpeningMovs.length > 0
+    );
   }
 
   async deleteCommodityAndOpeningMovements(commodityId: string): Promise<void> {

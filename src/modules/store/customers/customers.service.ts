@@ -7,7 +7,6 @@ import {
   toDbMoney,
   toMoneyNumber,
 } from '../../../shared/money/money.js';
-import { DrizzleAaratSalesRepository } from '../../aarat/sales/aaratSales.repository.js';
 import { DrizzleSalesRepository } from '../sales/sales.repository.js';
 import { nextDocumentSequence } from '../../../shared/numbering/sequence.js';
 import {
@@ -20,13 +19,25 @@ import {
   defaultCustomersRepository,
   type CustomersRepository,
 } from './customers.repository.js';
+import {
+  paginateArray,
+  buildPaginatedResult,
+  type PageSizeLimit,
+  type PaginatedResult,
+} from '../../../shared/pagination/pagination.js';
 import type {
   CreateCustomerInput,
   ReceiveCustomerPaymentInput,
   UpdateCustomerInput,
   UpdateCustomerPaymentInput,
 } from './customers.schema.js';
-import type { CustomerDto, StoredCustomer } from './customers.types.js';
+import type {
+  CustomerDto,
+  CustomerLedgerEntryDto,
+  CustomerLedgerSummary,
+  CustomerListSummary,
+  StoredCustomer,
+} from './customers.types.js';
 
 export function toCustomerDto(row: StoredCustomer): CustomerDto {
   const effectiveDate = row.lastTxDate ?? row.createdAt;
@@ -55,9 +66,41 @@ export class CustomersService {
     this.repo = repo;
   }
 
-  async list(options?: { search?: string | undefined; limit?: number; offset?: number }): Promise<CustomerDto[]> {
+  async list(options?: {
+    search?: string | undefined;
+    limit?: number | undefined;
+    offset?: number | undefined;
+  }): Promise<CustomerDto[]> {
     const rows = await this.repo.list(options);
     return rows.map(toCustomerDto);
+  }
+
+  async listPaginated(options: {
+    page: number;
+    limit: PageSizeLimit;
+    offset: number;
+    search?: string | undefined;
+    division?: 'all' | 'store' | 'aarat' | undefined;
+    balance?: 'all' | 'outstanding' | 'advance' | 'zero' | undefined;
+    status?: 'all' | 'Active' | 'Inactive' | undefined;
+    date?: string | undefined;
+  }): Promise<PaginatedResult<CustomerDto, CustomerListSummary>> {
+    const { rows, total, summary } = await this.repo.listPaginated({
+      search: options.search,
+      division: options.division,
+      balance: options.balance,
+      status: options.status,
+      date: options.date,
+      limit: options.limit === 'all' ? undefined : options.limit,
+      offset: options.limit === 'all' ? 0 : options.offset,
+    });
+    return buildPaginatedResult(
+      rows.map(toCustomerDto),
+      total,
+      options.page,
+      options.limit,
+      summary,
+    );
   }
 
   async getByCodeOrName(codeOrName: string): Promise<CustomerDto> {
@@ -389,8 +432,8 @@ export class CustomersService {
         return toCustomerDto(updated);
       }
 
-      // Division: Aarat Trading (strictly isolated balance & ledger)
-      const aaratSalesRepo = new DrizzleAaratSalesRepository(db);
+      // Division: Aarat Trading (strictly isolated balance & ledger, backed by unified store_sales)
+      const salesRepo = new DrizzleSalesRepository(db);
       const openAaratInvoices = await txRepo.listOpenPostedAaratSalesForUpdate(customer.id);
       let remainingAmount = parseDecimal(amountStr);
       let runningBalance = parseDecimal(customer.aaratBalance);
@@ -403,13 +446,13 @@ export class CustomersService {
         const alloc = remainingAmount.lte(invDue) ? remainingAmount : invDue;
         const allocStr = toDbMoney(alloc);
         const nextInvRec = toDbMoney(addMoney(inv.receivedAmount, allocStr));
-        await aaratSalesRepo.updateReceivedAmount(inv.id, nextInvRec);
+        await salesRepo.updateReceivedAmount(inv.id, nextInvRec);
 
         const paymentNo = await nextDocumentSequence(db, 'PAY', { padLength: 4 });
         const ref = input.reference || paymentNo;
         runningBalance = subMoney(runningBalance, allocStr);
 
-        await txRepo.createAaratPayment({
+        await txRepo.createStorePayment({
           paymentNo,
           customerId: customer.id,
           saleId: inv.id,
@@ -485,12 +528,62 @@ export class CustomersService {
   async getLedger(
     code: string,
     division: 'store' | 'aarat' | 'all' = 'all',
-  ): Promise<KhataLedgerEntryDto[]> {
+  ): Promise<CustomerLedgerEntryDto[]> {
     const customer = await this.repo.findByCodeOrName(code);
     if (!customer) {
       throw new NotFoundError('Customer not found.');
     }
     return this.repo.listLedgerEntries(customer.id, customer.code, division);
+  }
+
+  async getLedgerPaginated(
+    code: string,
+    options: {
+      division: 'store' | 'aarat' | 'all';
+      from?: string | undefined;
+      to?: string | undefined;
+      type?: string | undefined;
+      search?: string | undefined;
+      page: number;
+      limit: PageSizeLimit;
+    },
+  ): Promise<PaginatedResult<CustomerLedgerEntryDto, CustomerLedgerSummary>> {
+    const customer = await this.repo.findByCodeOrName(code);
+    if (!customer) {
+      throw new NotFoundError('Customer not found.');
+    }
+    const allEntries = await this.repo.listLedgerEntries(customer.id, customer.code, options.division);
+    const q = (options.search ?? '').trim().toLowerCase();
+    const ty = options.type ?? 'all';
+    const f = options.from?.trim() ?? '';
+    const t = options.to?.trim() ?? '';
+
+    const filtered = allEntries.filter((e) => {
+      const okFrom = !f || !e.isoDate || e.isoDate >= f;
+      const okTo = !t || !e.isoDate || e.isoDate <= t;
+      const okType =
+        ty === 'all' ||
+        (ty === 'Opening' && e.reference.startsWith('OPEN')) ||
+        (ty === 'Sale' && e.reference.startsWith('INV') && e.type !== 'Cash Given') ||
+        (ty === 'Cash Given' && e.type === 'Cash Given') ||
+        (ty === 'Aarat Sale' && e.reference.startsWith('AAR')) ||
+        (ty === 'Payment' && e.credit > 0);
+      const okQ =
+        !q || e.reference.toLowerCase().includes(q) || e.description.toLowerCase().includes(q);
+      return okFrom && okTo && okType && okQ;
+    });
+
+    const totalBalance = toMoneyNumber(customer.storeBalance) + toMoneyNumber(customer.aaratBalance);
+    const summary: CustomerLedgerSummary = {
+      sumDebit: filtered.reduce((s, e) => s + e.debit, 0),
+      sumCredit: filtered.reduce((s, e) => s + e.credit, 0),
+      totalDebits: allEntries.reduce((s, e) => s + e.debit, 0),
+      totalCredits: allEntries.reduce((s, e) => s + e.credit, 0),
+      closingBalance:
+        filtered.length > 0 ? filtered[filtered.length - 1]!.runningBalance : totalBalance,
+    };
+
+    return paginateArray(filtered, { page: options.page, limit: options.limit }, summary);
   }
 
   async deleteCustomer(code: string): Promise<{ deletedCode: string }> {
@@ -555,8 +648,8 @@ export class CustomersService {
       }
 
       if (found.row.saleId) {
-        const aaratSalesRepo = new DrizzleAaratSalesRepository(db);
-        const sale = await aaratSalesRepo.findByIdOrNoForUpdate(found.row.saleId);
+        const salesRepo = new DrizzleSalesRepository(db);
+        const sale = await salesRepo.findByIdOrNoForUpdate(found.row.saleId);
         if (!sale) throw new NotFoundError('Linked Aarat sale not found.');
         const nextRec = addMoney(sale.receivedAmount, delta);
         if (nextRec.lt(0) || nextRec.gt(parseDecimal(sale.totalAmount))) {
@@ -564,7 +657,7 @@ export class CustomersService {
             `Updated payment exceeds Aarat sale total (PKR ${sale.totalAmount}).`,
           );
         }
-        await aaratSalesRepo.updateReceivedAmount(sale.id, toDbMoney(nextRec));
+        await salesRepo.updateReceivedAmount(sale.id, toDbMoney(nextRec));
       }
 
       const nextAaratBal = subMoney(customer.aaratBalance, delta);
@@ -610,11 +703,11 @@ export class CustomersService {
       }
 
       if (found.row.saleId) {
-        const aaratSalesRepo = new DrizzleAaratSalesRepository(db);
-        const sale = await aaratSalesRepo.findByIdOrNoForUpdate(found.row.saleId);
+        const salesRepo = new DrizzleSalesRepository(db);
+        const sale = await salesRepo.findByIdOrNoForUpdate(found.row.saleId);
         if (sale) {
           const nextRec = subMoney(sale.receivedAmount, found.row.amount);
-          await aaratSalesRepo.updateReceivedAmount(sale.id, toDbMoney(nextRec.lt(0) ? 0 : nextRec));
+          await salesRepo.updateReceivedAmount(sale.id, toDbMoney(nextRec.lt(0) ? 0 : nextRec));
         }
       }
       const nextAaratBal = addMoney(customer.aaratBalance, found.row.amount);

@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { paginationQuerySchema } from '../../../shared/pagination/pagination.js';
 import {
   entityStatusSchema,
   isoDateSchema,
@@ -47,6 +48,18 @@ export const makeSupplierPaymentSchema = z.object({
   method: paymentMethodSchema,
   reference: z.string().trim().max(120).optional().default(''),
   notes: z.string().trim().max(1000).optional().nullable(),
+});
+
+export const listSuppliersQuerySchema = paginationQuerySchema.extend({
+  balance: z.enum(['all', 'outstanding', 'advance', 'zero']).optional().default('all'),
+  status: z.enum(['all', 'Active', 'Inactive']).optional().default('all'),
+  date: z.string().trim().max(20).optional(),
+});
+
+export const supplierLedgerQuerySchema = paginationQuerySchema.extend({
+  from: z.string().trim().max(20).optional(),
+  to: z.string().trim().max(20).optional(),
+  type: z.string().trim().max(40).optional().default('all'),
 });
 
 export type CreateSupplierInput = z.infer<typeof createSupplierSchema>;

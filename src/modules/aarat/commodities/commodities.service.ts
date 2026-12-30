@@ -10,6 +10,11 @@ import {
   toQtyNumber,
 } from '../../../shared/money/money.js';
 import { nextDocumentSequence } from '../../../shared/numbering/sequence.js';
+import {
+  paginateArray,
+  type PageSizeLimit,
+  type PaginatedResult,
+} from '../../../shared/pagination/pagination.js';
 import { toIsoDate } from '../../../shared/types/common.js';
 import {
   defaultCommoditiesRepository,
@@ -22,7 +27,9 @@ import type {
 } from './commodities.schema.js';
 import type {
   CommodityDto,
+  CommodityListSummary,
   CommodityMovementDto,
+  CommodityMovementSummary,
   StoredCommodity,
 } from './commodities.types.js';
 
@@ -49,9 +56,65 @@ export class CommoditiesService {
     this.repo = repo;
   }
 
-  async list(options?: { search?: string | undefined; limit?: number; offset?: number }): Promise<CommodityDto[]> {
+  async list(options?: {
+    search?: string | undefined;
+    limit?: number | undefined;
+    offset?: number | undefined;
+  }): Promise<CommodityDto[]> {
     const rows = await this.repo.list(options);
     return rows.map(toCommodityDto);
+  }
+
+  async listPaginated(options: {
+    page: number;
+    limit: PageSizeLimit;
+    search?: string | undefined;
+    category?: string | undefined;
+    status?: string | undefined;
+    sortBy?: 'default' | 'name-asc' | 'stock-asc' | 'value-desc' | undefined;
+  }): Promise<PaginatedResult<CommodityDto, CommodityListSummary>> {
+    const allRows = await this.repo.list();
+    const commodities = allRows.map(toCommodityDto);
+
+    const getStatus = (c: CommodityDto) => {
+      if (c.availMann <= 0) return 'Out of Stock';
+      if (c.availMann < c.minAlertMann) return 'Low Stock';
+      return 'In Stock';
+    };
+
+    const summary: CommodityListSummary = {
+      count: commodities.length,
+      totalVal: commodities.reduce((s, c) => s + c.availMann * c.avgRatePerMann, 0),
+      totalMann: commodities.reduce((s, c) => s + c.availMann, 0),
+      lowCount: commodities.filter((c) => getStatus(c) !== 'In Stock').length,
+    };
+
+    const q = (options.search ?? '').trim().toLowerCase();
+    const cat = options.category ?? 'all';
+    const st = options.status ?? 'all';
+
+    let filtered = commodities.filter((c) => {
+      const okQ =
+        !q ||
+        c.name.toLowerCase().includes(q) ||
+        c.code.toLowerCase().includes(q) ||
+        c.variety.toLowerCase().includes(q);
+      const okCat = cat === 'all' || c.category === cat;
+      const okSt = st === 'all' || getStatus(c) === st;
+      return okQ && okCat && okSt;
+    });
+
+    if (options.sortBy === 'name-asc') {
+      filtered = [...filtered].sort((a, b) => a.name.localeCompare(b.name));
+    } else if (options.sortBy === 'stock-asc') {
+      filtered = [...filtered].sort((a, b) => a.availMann - b.availMann);
+    } else if (options.sortBy === 'value-desc') {
+      filtered = [...filtered].sort(
+        (a, b) => b.availMann * b.avgRatePerMann - a.availMann * a.avgRatePerMann,
+      );
+    }
+
+    return paginateArray(filtered, { page: options.page, limit: options.limit }, summary);
   }
 
   async getByCode(code: string): Promise<CommodityDto> {
@@ -64,10 +127,69 @@ export class CommoditiesService {
 
   async listMovements(options?: {
     commodityCode?: string | undefined;
-    limit?: number;
-    offset?: number;
+    limit?: number | undefined;
+    offset?: number | undefined;
   }): Promise<CommodityMovementDto[]> {
     return this.repo.listMovements(options);
+  }
+
+  async listMovementsPaginated(options: {
+    commodityCode?: string | undefined;
+    page: number;
+    limit: PageSizeLimit;
+    search?: string | undefined;
+    type?: string | undefined;
+    date?: string | undefined;
+  }): Promise<PaginatedResult<CommodityMovementDto, CommodityMovementSummary>> {
+    const movements = await this.repo.listMovements({ commodityCode: options.commodityCode });
+    const monthSet = new Set<string>();
+    movements.forEach((m) => {
+      const parts = m.date.trim().split(/\s+/);
+      if (parts.length === 3) monthSet.add(`${parts[1]} ${parts[2]}`);
+    });
+
+    const summary: CommodityMovementSummary = {
+      openTotal: movements
+        .filter((m) => m.type === 'Opening')
+        .reduce((s, m) => s + m.qtyChangeMann, 0),
+      inTotal: movements
+        .filter((m) => m.type === 'Aarat Purchase')
+        .reduce((s, m) => s + m.qtyChangeMann, 0),
+      outTotal: Math.abs(
+        movements
+          .filter((m) => m.type === 'Aarat Sale')
+          .reduce((s, m) => s + m.qtyChangeMann, 0),
+      ),
+      adjTotal: movements
+        .filter((m) => m.type === 'Adjustment')
+        .reduce((s, m) => s + m.qtyChangeMann, 0),
+      months: Array.from(monthSet),
+    };
+
+    const q = (options.search ?? '').trim().toLowerCase();
+    const typeFilter = options.type ?? 'all';
+    const dateFilter = options.date ?? 'all';
+
+    const filtered = movements.filter((m) => {
+      const okQ =
+        !q ||
+        m.reference.toLowerCase().includes(q) ||
+        m.partyOrDescription.toLowerCase().includes(q);
+      const okType =
+        typeFilter === 'all' ||
+        (typeFilter === 'Purchase'
+          ? m.type === 'Aarat Purchase'
+          : typeFilter === 'Sale'
+            ? m.type === 'Aarat Sale'
+            : typeFilter === 'Stock Adjustment'
+              ? m.type === 'Adjustment'
+              : m.type === typeFilter);
+      const okDate =
+        dateFilter === 'all' || m.date.toLowerCase().includes(dateFilter.toLowerCase());
+      return okQ && okType && okDate;
+    });
+
+    return paginateArray(filtered, { page: options.page, limit: options.limit }, summary);
   }
 
   async save(

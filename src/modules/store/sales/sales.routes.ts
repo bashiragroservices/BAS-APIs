@@ -2,9 +2,9 @@ import { Router } from 'express';
 import { requireAuth } from '../../../core/auth/auth.middleware.js';
 import { optionalIdempotency } from '../../../core/middleware/idempotency.js';
 import { validateBody, validateParams, validateQuery } from '../../../core/middleware/validate.js';
-import { paginationQuerySchema } from '../../../shared/pagination/pagination.js';
 import { SalesController } from './sales.controller.js';
 import {
+  listSalesQuerySchema,
   reverseSaleSchema,
   saleIdParamSchema,
   salePaymentSchema,
@@ -18,7 +18,7 @@ export function createStoreSalesRouter(service: SalesService = defaultSalesServi
 
   router.use(requireAuth);
 
-  router.get('/', validateQuery(paginationQuerySchema), controller.list);
+  router.get('/', validateQuery(listSalesQuerySchema), controller.list);
   router.post('/', optionalIdempotency, validateBody(saveSaleSchema), controller.create);
   router.get('/:id', validateParams(saleIdParamSchema), controller.getOne);
   router.put(

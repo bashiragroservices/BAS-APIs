@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { paginationQuerySchema } from '../../../shared/pagination/pagination.js';
 import { isoDateSchema, paymentMethodSchema } from '../../../shared/types/common.js';
 
 export const aaratSaleIdParamSchema = z.object({
@@ -51,6 +52,14 @@ export const reverseAaratSaleSchema = z
   })
   .optional()
   .default({});
+
+export const listAaratSalesQuerySchema = paginationQuerySchema.extend({
+  commodity: z.string().trim().max(140).optional().default('all'),
+  customer: z.string().trim().max(140).optional().default('all'),
+  paymentStatus: z.string().trim().max(40).optional().default('all'),
+  status: z.string().trim().max(40).optional().default('all'),
+  sortBy: z.enum(['newest', 'highest', 'remaining']).optional().default('newest'),
+});
 
 export type SaveAaratSaleInput = z.infer<typeof saveAaratSaleSchema>;
 export type AaratSalePaymentInput = z.infer<typeof aaratSalePaymentSchema>;

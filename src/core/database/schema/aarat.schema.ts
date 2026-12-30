@@ -40,7 +40,6 @@ export const aaratFarmers = pgTable(
   },
   (table) => [
     check('aarat_farmers_open_non_neg', sql`${table.openingBalance} >= 0`),
-    check('aarat_farmers_pay_non_neg', sql`${table.currentPayable} >= 0`),
     check('aarat_farmers_status_check', sql`${table.status} IN ('Active', 'Inactive')`),
     index('aarat_farmers_name_idx').on(table.name),
   ],
@@ -103,7 +102,7 @@ export const aaratCommodityMovements = pgTable(
     check('aarat_mov_bal_non_neg', sql`${table.balanceAfterMann} >= 0`),
     check(
       'aarat_mov_type_check',
-      sql`${table.type} IN ('Aarat Purchase', 'Aarat Sale', 'Adjustment', 'Reversal', 'Opening')`,
+      sql`${table.type} IN ('Aarat Purchase', 'Aarat Sale', 'Adjustment', 'Reversal', 'Opening', 'Payroll')`,
     ),
     index('aarat_mov_cmd_idx').on(table.commodityId, table.createdAt),
     index('aarat_mov_ref_idx').on(table.referenceNo),
@@ -138,6 +137,9 @@ export const aaratPurchases = pgTable(
       .notNull()
       .default('0.00'),
     netPayable: numeric('net_payable', { precision: 14, scale: 2 }).notNull(),
+    advanceAdjusted: numeric('advance_adjusted', { precision: 14, scale: 2 })
+      .notNull()
+      .default('0.00'),
     paidAmount: numeric('paid_amount', { precision: 14, scale: 2 }).notNull().default('0.00'),
     status: varchar('status', { length: 16 }).notNull().default('Draft'),
     vehicleRef: varchar('vehicle_ref', { length: 80 }),
@@ -157,8 +159,12 @@ export const aaratPurchases = pgTable(
     check('aarat_pur_bardana_non_neg', sql`${table.bardanaKg} >= 0`),
     check('aarat_pur_net_wt_pos', sql`${table.netWeightKg} > 0`),
     check('aarat_pur_net_pay_non_neg', sql`${table.netPayable} >= 0`),
+    check('aarat_pur_adv_non_neg', sql`${table.advanceAdjusted} >= 0`),
     check('aarat_pur_paid_non_neg', sql`${table.paidAmount} >= 0`),
-    check('aarat_pur_paid_lte_net', sql`${table.paidAmount} <= ${table.netPayable}`),
+    check(
+      'aarat_pur_sett_lte_net',
+      sql`${table.paidAmount} + ${table.advanceAdjusted} <= ${table.netPayable}`,
+    ),
     check('aarat_pur_status_check', sql`${table.status} IN ('Draft', 'Posted', 'Reversed')`),
     index('aarat_pur_farmer_idx').on(table.farmerId),
     index('aarat_pur_commodity_idx').on(table.commodityId),

@@ -1,13 +1,13 @@
 import { Router } from 'express';
 import { optionalIdempotency } from '../../../core/middleware/idempotency.js';
 import { validateBody, validateParams, validateQuery } from '../../../core/middleware/validate.js';
-import { paginationQuerySchema } from '../../../shared/pagination/pagination.js';
 import { CustomersController } from './customers.controller.js';
 import {
   createCustomerSchema,
   customerCodeParamSchema,
   customerLedgerQuerySchema,
   customerPaymentIdParamSchema,
+  listCustomersQuerySchema,
   receiveCustomerPaymentSchema,
   updateCustomerPaymentSchema,
   updateCustomerSchema,
@@ -20,7 +20,7 @@ export function createCustomersRouter(
   const router = Router();
   const controller = new CustomersController(service);
 
-  router.get('/', validateQuery(paginationQuerySchema), controller.list);
+  router.get('/', validateQuery(listCustomersQuerySchema), controller.list);
   router.post('/', optionalIdempotency, validateBody(createCustomerSchema), controller.create);
   router.get('/:code', validateParams(customerCodeParamSchema), controller.getOne);
   router.put(

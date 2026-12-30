@@ -7,20 +7,34 @@ import {
 } from '../../../core/database/schema/index.js';
 import type { PaymentMethod } from '../../../shared/types/common.js';
 import type { DocumentLifecycleStatus } from '../purchases/purchases.types.js';
-import type { StoredSaleHeader, StoredSaleItem, StoredSalePayment } from './sales.types.js';
+import type {
+  SaleBuyerType,
+  SaleDivision,
+  SaleItemSource,
+  StoredSaleHeader,
+  StoredSaleItem,
+  StoredSalePayment,
+} from './sales.types.js';
 
 export interface SaveSaleHeaderData {
   saleNo: string;
   saleDate: string;
+  buyerType: SaleBuyerType;
   isWalkIn: boolean;
   customerId: string | null;
+  farmerId: string | null;
   customerCode: string;
   customerName: string;
   customerPhone: string;
+  saleDivision: SaleDivision;
+  storePortion: string;
+  aaratPortion: string;
   itemsCount: number;
   subtotal: string;
   discount: string;
   shippingFee: string;
+  cashGiven: string;
+  cashGivenNotes: string | null;
   totalAmount: string;
   advanceApplied: string;
   receivedAmount: string;
@@ -32,13 +46,17 @@ export interface SaveSaleHeaderData {
 }
 
 export interface SaveSaleItemData {
-  productId: string;
+  itemSource: SaleItemSource;
+  productId: string | null;
   productCode: string;
+  commodityId: string | null;
+  commodityCode: string | null;
   productName: string;
   category: string;
   packing: string;
   unit: string;
   qty: string;
+  qtyInMann: string | null;
   rate: string;
   discount: string;
   lineTotal: string;
@@ -51,20 +69,40 @@ function normalizeStatus(raw: string): DocumentLifecycleStatus {
   return 'Draft';
 }
 
+function normalizeDivision(raw: string): SaleDivision {
+  if (raw === 'aarat' || raw === 'mixed' || raw === 'store') {
+    return raw;
+  }
+  return 'store';
+}
+
+function normalizeBuyerType(raw: string, isWalkIn: boolean): SaleBuyerType {
+  if (raw === 'farmer') return 'farmer';
+  if (raw === 'walkin' || raw === 'walk_in' || isWalkIn) return 'walkin';
+  return 'customer';
+}
+
 function toHeader(row: typeof storeSales.$inferSelect): StoredSaleHeader {
   return {
     id: row.id,
     saleNo: row.saleNo,
     saleDate: row.saleDate,
+    buyerType: normalizeBuyerType(row.buyerType, row.isWalkIn),
     isWalkIn: row.isWalkIn,
     customerId: row.customerId,
+    farmerId: row.farmerId,
     customerCode: row.customerCode,
     customerName: row.customerName,
     customerPhone: row.customerPhone,
+    saleDivision: normalizeDivision(row.saleDivision),
+    storePortion: row.storePortion,
+    aaratPortion: row.aaratPortion,
     itemsCount: row.itemsCount,
     subtotal: row.subtotal,
     discount: row.discount,
     shippingFee: row.shippingFee,
+    cashGiven: row.cashGiven,
+    cashGivenNotes: row.cashGivenNotes,
     totalAmount: row.totalAmount,
     advanceApplied: row.advanceApplied,
     receivedAmount: row.receivedAmount,
@@ -82,13 +120,17 @@ function toItem(row: typeof storeSaleItems.$inferSelect): StoredSaleItem {
   return {
     id: row.id,
     saleId: row.saleId,
+    itemSource: row.itemSource === 'aarat' ? 'aarat' : 'store',
     productId: row.productId,
     productCode: row.productCode,
+    commodityId: row.commodityId,
+    commodityCode: row.commodityCode,
     productName: row.productName,
     category: row.category,
     packing: row.packing,
     unit: row.unit,
     qty: row.qty,
+    qtyInMann: row.qtyInMann,
     rate: row.rate,
     discount: row.discount,
     lineTotal: row.lineTotal,
@@ -127,20 +169,20 @@ export class DrizzleSalesRepository {
     return withTransaction(async (tx) => fn(tx, new DrizzleSalesRepository(tx)));
   }
 
-  async list(options?: { limit?: number; offset?: number }): Promise<{
+  async list(options?: { limit?: number | undefined; offset?: number | undefined }): Promise<{
     headers: StoredSaleHeader[];
     itemsBySaleId: Map<string, StoredSaleItem[]>;
     paymentsBySaleId: Map<string, StoredSalePayment[]>;
   }> {
-    const limit = Math.min(options?.limit ?? 100, 200);
-    const offset = options?.offset ?? 0;
-
-    const headerRows = await this.db
+    const baseQuery = this.db
       .select()
       .from(storeSales)
-      .orderBy(desc(storeSales.saleDate), desc(storeSales.createdAt))
-      .limit(limit)
-      .offset(offset);
+      .orderBy(desc(storeSales.saleDate), desc(storeSales.createdAt));
+
+    const headerRows =
+      options?.limit !== undefined
+        ? await baseQuery.limit(options.limit).offset(options.offset ?? 0)
+        : await baseQuery;
 
     const headers = headerRows.map(toHeader);
     const saleIds = headers.map((h) => h.id);
@@ -264,10 +306,13 @@ export class DrizzleSalesRepository {
       throw new Error('Failed to create sale header.');
     }
 
-    const insertedItems = await this.db
-      .insert(storeSaleItems)
-      .values(items.map((item) => ({ ...item, saleId: createdHeader.id })))
-      .returning();
+    const insertedItems =
+      items.length > 0
+        ? await this.db
+            .insert(storeSaleItems)
+            .values(items.map((item) => ({ ...item, saleId: createdHeader.id })))
+            .returning()
+        : [];
 
     return {
       header: toHeader(createdHeader),
@@ -293,10 +338,13 @@ export class DrizzleSalesRepository {
 
     await this.db.delete(storeSaleItems).where(eq(storeSaleItems.saleId, saleId));
 
-    const insertedItems = await this.db
-      .insert(storeSaleItems)
-      .values(items.map((item) => ({ ...item, saleId: updatedHeader.id })))
-      .returning();
+    const insertedItems =
+      items.length > 0
+        ? await this.db
+            .insert(storeSaleItems)
+            .values(items.map((item) => ({ ...item, saleId: updatedHeader.id })))
+            .returning()
+        : [];
 
     return {
       header: toHeader(updatedHeader),

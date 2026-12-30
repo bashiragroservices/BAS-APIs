@@ -109,19 +109,19 @@ export class DrizzleAaratSalesRepository {
     return withTransaction(async (tx) => fn(tx, new DrizzleAaratSalesRepository(tx)));
   }
 
-  async list(options?: { limit?: number; offset?: number }): Promise<{
+  async list(options?: { limit?: number | undefined; offset?: number | undefined }): Promise<{
     headers: StoredAaratSaleHeader[];
     paymentsBySaleId: Map<string, StoredAaratCustomerPayment[]>;
   }> {
-    const limit = Math.min(options?.limit ?? 100, 200);
-    const offset = options?.offset ?? 0;
-
-    const headerRows = await this.db
+    const baseQuery = this.db
       .select()
       .from(aaratSales)
-      .orderBy(desc(aaratSales.saleDate), desc(aaratSales.createdAt))
-      .limit(limit)
-      .offset(offset);
+      .orderBy(desc(aaratSales.saleDate), desc(aaratSales.createdAt));
+
+    const headerRows =
+      options?.limit !== undefined
+        ? await baseQuery.limit(options.limit).offset(options.offset ?? 0)
+        : await baseQuery;
 
     const headers = headerRows.map(toHeader);
     const ids = headers.map((h) => h.id);

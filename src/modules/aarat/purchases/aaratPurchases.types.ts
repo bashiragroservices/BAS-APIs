@@ -34,12 +34,24 @@ export interface AaratPurchaseDto {
   ratePer40Kg: number;
   grossAmount: number;
   deductions: AaratDeductionDto[];
+  totalDeductions: number;
+  netPayable: number;
+  advanceAdjusted: number;
   paidAmount: number;
   status: DocumentLifecycleStatus;
   vehicleRef?: string;
   lotRef?: string;
   notes?: string;
   payments: AaratPaymentDto[];
+}
+
+export interface AaratPurchaseListSummary {
+  totalNet: number;
+  totalPaid: number;
+  remaining: number;
+  totalNetMann: number;
+  commodities: string[];
+  farmers: string[];
 }
 
 export interface StoredAaratPurchaseHeader {
@@ -62,6 +74,7 @@ export interface StoredAaratPurchaseHeader {
   grossAmount: string;
   totalDeductions: string;
   netPayable: string;
+  advanceAdjusted: string;
   paidAmount: string;
   status: DocumentLifecycleStatus;
   vehicleRef: string | null;

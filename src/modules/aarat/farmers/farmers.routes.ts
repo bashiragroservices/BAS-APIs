@@ -2,13 +2,16 @@ import { Router } from 'express';
 import { requireAuth } from '../../../core/auth/auth.middleware.js';
 import { optionalIdempotency } from '../../../core/middleware/idempotency.js';
 import { validateBody, validateParams, validateQuery } from '../../../core/middleware/validate.js';
-import { paginationQuerySchema } from '../../../shared/pagination/pagination.js';
 import { FarmersController } from './farmers.controller.js';
 import {
   createFarmerSchema,
+  farmerAdvanceNoParamSchema,
   farmerCodeParamSchema,
   farmerPaymentIdParamSchema,
+  listFarmersQuerySchema,
   makeFarmerPaymentSchema,
+  recordFarmerRecoverySchema,
+  saveFarmerAdvanceSchema,
   updateFarmerSchema,
 } from './farmers.schema.js';
 import { defaultFarmersService, type FarmersService } from './farmers.service.js';
@@ -19,9 +22,36 @@ export function createAaratFarmersRouter(service: FarmersService = defaultFarmer
 
   router.use(requireAuth);
 
-  router.get('/', validateQuery(paginationQuerySchema), controller.list);
+  router.get('/', validateQuery(listFarmersQuerySchema), controller.list);
+  router.get('/advances', controller.listAllAdvances);
   router.post('/', optionalIdempotency, validateBody(createFarmerSchema), controller.create);
+  router.put(
+    '/advances/:advanceNo',
+    validateParams(farmerAdvanceNoParamSchema),
+    validateBody(saveFarmerAdvanceSchema),
+    controller.updateAdvance,
+  );
+  router.delete(
+    '/advances/:advanceNo',
+    validateParams(farmerAdvanceNoParamSchema),
+    controller.deleteAdvance,
+  );
   router.get('/:code', validateParams(farmerCodeParamSchema), controller.getOne);
+  router.get('/:code/advances', validateParams(farmerCodeParamSchema), controller.listFarmerAdvances);
+  router.post(
+    '/:code/advances',
+    optionalIdempotency,
+    validateParams(farmerCodeParamSchema),
+    validateBody(saveFarmerAdvanceSchema),
+    controller.recordAdvance,
+  );
+  router.post(
+    '/:code/recovery',
+    optionalIdempotency,
+    validateParams(farmerCodeParamSchema),
+    validateBody(recordFarmerRecoverySchema),
+    controller.recordCashRecovery,
+  );
   router.put(
     '/:code',
     validateParams(farmerCodeParamSchema),

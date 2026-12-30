@@ -78,13 +78,29 @@ export interface CreateCustomerKhataRecord {
   customerId: string;
   entryDate: string;
   referenceNo: string;
-  entryType: 'Opening' | 'Sale' | 'Payment' | 'Reversal' | 'Adjustment';
+  entryType: 'Opening' | 'Sale' | 'Cash Given' | 'Payment' | 'Reversal' | 'Adjustment';
   description: string;
   debit: string;
   credit: string;
   runningBalance: string;
   method: string | null;
   recordedByName: string;
+}
+
+export interface CustomerListSummary {
+  totalCustomers: number;
+  totalReceivables: number;
+  outstandingCount: number;
+  zeroCount: number;
+  totalAdvanceCredits: number;
+}
+
+export interface CustomerLedgerSummary {
+  sumDebit: number;
+  sumCredit: number;
+  totalDebits: number;
+  totalCredits: number;
+  closingBalance: number;
 }
 
 export type CustomerLedgerEntryDto = KhataLedgerEntryDto & {

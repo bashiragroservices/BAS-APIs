@@ -121,20 +121,20 @@ export class DrizzlePurchasesRepository {
     return withTransaction(async (tx) => fn(tx, new DrizzlePurchasesRepository(tx)));
   }
 
-  async list(options?: { limit?: number; offset?: number }): Promise<{
+  async list(options?: { limit?: number | undefined; offset?: number | undefined }): Promise<{
     headers: StoredPurchaseHeader[];
     itemsByPurchaseId: Map<string, StoredPurchaseItem[]>;
     paymentsByPurchaseId: Map<string, StoredPurchasePayment[]>;
   }> {
-    const limit = Math.min(options?.limit ?? 100, 200);
-    const offset = options?.offset ?? 0;
-
-    const headerRows = await this.db
+    const baseQuery = this.db
       .select()
       .from(storePurchases)
-      .orderBy(desc(storePurchases.purchaseDate), desc(storePurchases.createdAt))
-      .limit(limit)
-      .offset(offset);
+      .orderBy(desc(storePurchases.purchaseDate), desc(storePurchases.createdAt));
+
+    const headerRows =
+      options?.limit !== undefined
+        ? await baseQuery.limit(options.limit).offset(options.offset ?? 0)
+        : await baseQuery;
 
     const headers = headerRows.map(toHeader);
     const purchaseIds = headers.map((h) => h.id);

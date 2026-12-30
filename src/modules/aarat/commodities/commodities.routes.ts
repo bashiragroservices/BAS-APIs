@@ -2,12 +2,13 @@ import { Router } from 'express';
 import { requireAuth } from '../../../core/auth/auth.middleware.js';
 import { optionalIdempotency } from '../../../core/middleware/idempotency.js';
 import { validateBody, validateParams, validateQuery } from '../../../core/middleware/validate.js';
-import { paginationQuerySchema } from '../../../shared/pagination/pagination.js';
 import { CommoditiesController } from './commodities.controller.js';
 import {
   adjustCommoditySchema,
   commodityCodeParamSchema,
   commodityMovementParamSchema,
+  listCommoditiesQuerySchema,
+  listCommodityMovementsQuerySchema,
   saveCommoditySchema,
   updateCommodityAdjustmentSchema,
 } from './commodities.schema.js';
@@ -21,9 +22,9 @@ export function createAaratCommoditiesRouter(
 
   router.use(requireAuth);
 
-  router.get('/', validateQuery(paginationQuerySchema), controller.list);
+  router.get('/', validateQuery(listCommoditiesQuerySchema), controller.list);
   router.post('/', optionalIdempotency, validateBody(saveCommoditySchema), controller.save);
-  router.get('/movements', validateQuery(paginationQuerySchema), controller.listAllMovements);
+  router.get('/movements', validateQuery(listCommodityMovementsQuerySchema), controller.listAllMovements);
   router.get('/:code', validateParams(commodityCodeParamSchema), controller.getOne);
   router.put(
     '/:code',
@@ -35,7 +36,7 @@ export function createAaratCommoditiesRouter(
   router.get(
     '/:code/movements',
     validateParams(commodityCodeParamSchema),
-    validateQuery(paginationQuerySchema),
+    validateQuery(listCommodityMovementsQuerySchema),
     controller.listCommodityMovements,
   );
   router.post(

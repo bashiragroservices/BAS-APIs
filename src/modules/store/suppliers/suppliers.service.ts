@@ -18,12 +18,24 @@ import {
   defaultSuppliersRepository,
   type SuppliersRepository,
 } from './suppliers.repository.js';
+import {
+  buildPaginatedResult,
+  paginateArray,
+  type PageSizeLimit,
+  type PaginatedResult,
+} from '../../../shared/pagination/pagination.js';
 import type {
   CreateSupplierInput,
   MakeSupplierPaymentInput,
   UpdateSupplierInput,
 } from './suppliers.schema.js';
-import type { KhataLedgerEntryDto, StoredSupplier, SupplierDto } from './suppliers.types.js';
+import type {
+  KhataLedgerEntryDto,
+  StoredSupplier,
+  SupplierDto,
+  SupplierLedgerSummary,
+  SupplierListSummary,
+} from './suppliers.types.js';
 
 export function toSupplierDto(row: StoredSupplier): SupplierDto {
   const effectiveDate = row.lastTxDate ?? row.createdAt;
@@ -51,9 +63,39 @@ export class SuppliersService {
     this.repo = repo;
   }
 
-  async list(options?: { search?: string | undefined; limit?: number; offset?: number }): Promise<SupplierDto[]> {
+  async list(options?: {
+    search?: string | undefined;
+    limit?: number | undefined;
+    offset?: number | undefined;
+  }): Promise<SupplierDto[]> {
     const rows = await this.repo.list(options);
     return rows.map(toSupplierDto);
+  }
+
+  async listPaginated(options: {
+    page: number;
+    limit: PageSizeLimit;
+    offset: number;
+    search?: string | undefined;
+    balance?: 'all' | 'outstanding' | 'advance' | 'zero' | undefined;
+    status?: 'all' | 'Active' | 'Inactive' | undefined;
+    date?: string | undefined;
+  }): Promise<PaginatedResult<SupplierDto, SupplierListSummary>> {
+    const { rows, total, summary } = await this.repo.listPaginated({
+      search: options.search,
+      balance: options.balance,
+      status: options.status,
+      date: options.date,
+      limit: options.limit === 'all' ? undefined : options.limit,
+      offset: options.limit === 'all' ? 0 : options.offset,
+    });
+    return buildPaginatedResult(
+      rows.map(toSupplierDto),
+      total,
+      options.page,
+      options.limit,
+      summary,
+    );
   }
 
   async getByCodeOrName(codeOrName: string): Promise<SupplierDto> {
@@ -293,6 +335,56 @@ export class SuppliersService {
       throw new NotFoundError('Supplier not found.');
     }
     return this.repo.listLedgerEntries(supplier.id, supplier.code);
+  }
+
+  async getLedgerPaginated(
+    codeOrName: string,
+    options: {
+      from?: string | undefined;
+      to?: string | undefined;
+      type?: string | undefined;
+      search?: string | undefined;
+      page: number;
+      limit: PageSizeLimit;
+    },
+  ): Promise<PaginatedResult<KhataLedgerEntryDto, SupplierLedgerSummary>> {
+    const supplier = await this.repo.findByCodeOrName(codeOrName);
+    if (!supplier) {
+      throw new NotFoundError('Supplier not found.');
+    }
+    const allEntries = await this.repo.listLedgerEntries(supplier.id, supplier.code);
+    const q = (options.search ?? '').trim().toLowerCase();
+    const ty = options.type ?? 'all';
+    const f = options.from?.trim() ?? '';
+    const t = options.to?.trim() ?? '';
+
+    const filtered = allEntries.filter((e) => {
+      const okFrom = !f || !e.isoDate || e.isoDate >= f;
+      const okTo = !t || !e.isoDate || e.isoDate <= t;
+      const okType =
+        ty === 'all' ||
+        (ty === 'Opening' && e.reference.startsWith('OPEN')) ||
+        (ty === 'Purchase' && e.reference.startsWith('PUR')) ||
+        (ty === 'Payment' && e.debit > 0);
+      const okQ =
+        !q || e.reference.toLowerCase().includes(q) || e.description.toLowerCase().includes(q);
+      return okFrom && okTo && okType && okQ;
+    });
+
+    const summary: SupplierLedgerSummary = {
+      totalPurchases: allEntries
+        .filter((e) => e.reference.startsWith('PUR'))
+        .reduce((s, e) => s + e.credit, 0),
+      totalPayments: allEntries.reduce((s, e) => s + e.debit, 0),
+      sumDebit: filtered.reduce((s, e) => s + e.debit, 0),
+      sumCredit: filtered.reduce((s, e) => s + e.credit, 0),
+      closingBalance:
+        filtered.length > 0
+          ? filtered[filtered.length - 1]!.runningBalance
+          : toMoneyNumber(supplier.currentBalance),
+    };
+
+    return paginateArray(filtered, { page: options.page, limit: options.limit }, summary);
   }
 
   async deleteSupplier(codeOrName: string): Promise<{ deletedCode: string }> {

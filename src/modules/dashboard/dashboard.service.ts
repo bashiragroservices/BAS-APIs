@@ -100,6 +100,7 @@ export class DashboardService {
         todayFarmerPurchases: toMoneyNumber(metrics.aaratPurchasesTotal),
         totalCommodityKg: toQtyNumber(metrics.totalCommodityKg),
         farmerOutstanding: toMoneyNumber(metrics.farmerPayables),
+        farmerAdvancesReceivable: toMoneyNumber(metrics.farmerAdvancesReceivable),
       },
       chartSeries: {
         daily: dailySeries,

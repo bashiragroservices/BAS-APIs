@@ -1,5 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import { adjustCommoditySchema, saveCommoditySchema } from '../../src/modules/aarat/commodities/commodities.schema.js';
+import {
+  createFarmerSchema,
+  recordFarmerRecoverySchema,
+  saveFarmerAdvanceSchema,
+} from '../../src/modules/aarat/farmers/farmers.schema.js';
 import { saveAaratPurchaseSchema } from '../../src/modules/aarat/purchases/aaratPurchases.schema.js';
 import { saveAaratSaleSchema } from '../../src/modules/aarat/sales/aaratSales.schema.js';
 import {
@@ -8,12 +13,24 @@ import {
   updateCustomerSchema,
 } from '../../src/modules/store/customers/customers.schema.js';
 import { adjustStockSchema, createProductSchema } from '../../src/modules/store/products/products.schema.js';
+import {
+  branchPaymentSchema,
+  createBranchSchema,
+  createBranchTransferSchema,
+} from '../../src/modules/branches/branches.schema.js';
 import { savePurchaseSchema } from '../../src/modules/store/purchases/purchases.schema.js';
 import { saveSaleSchema } from '../../src/modules/store/sales/sales.schema.js';
 import {
   createSupplierSchema,
   updateSupplierSchema,
 } from '../../src/modules/store/suppliers/suppliers.schema.js';
+import {
+  createEmployeeSchema,
+  postMonthlySalariesSchema,
+  recordAdjustmentSchema,
+  recordInKindSchema,
+  recordPayoutSchema,
+} from '../../src/modules/payroll/payroll.schema.js';
 
 describe('Domain Zod validation schemas', () => {
   it('enforces valid Store product & stock adjustment payloads', () => {
@@ -307,5 +324,293 @@ describe('Domain Zod validation schemas', () => {
       expect(supAdv.data.openingBalanceType).toBe('advance');
       expect(supAdv.data.advancePaymentMethod).toBe('Cash');
     }
+  });
+
+  it('validates Employee Payroll schemas for payable/advance opening, uncapped payouts, and in-kind issues', () => {
+    const empPayable = createEmployeeSchema.safeParse({
+      name: 'Tariq Mahmood',
+      designation: 'Munshi',
+      phone: '0300-1112233',
+      agreedSalary: 35000,
+      openingBalanceType: 'payable',
+      openingBalance: 5000,
+    });
+    expect(empPayable.success).toBe(true);
+
+    const empAdvance = createEmployeeSchema.safeParse({
+      name: 'Sajid Ali',
+      designation: 'Driver',
+      phone: '',
+      agreedSalary: 30000,
+      openingBalanceType: 'advance',
+      openingBalance: 12000,
+    });
+    expect(empAdvance.success).toBe(true);
+
+    // Uncapped payout (can exceed agreedSalary)
+    expect(
+      recordPayoutSchema.safeParse({
+        amount: 65000,
+        date: '2026-12-20',
+        salaryMonth: '2026-12',
+        method: 'Cash',
+        reference: 'Emergency advance',
+      }).success,
+    ).toBe(true);
+
+    // In-kind Aarat wheat/rice bag requires commodityCode & Mann/kg unit
+    expect(
+      recordInKindSchema.safeParse({
+        source: 'aarat',
+        commodityCode: 'COM-001',
+        qty: 50,
+        unit: 'kg',
+        valueAmount: 4800,
+        date: '2026-12-20',
+      }).success,
+    ).toBe(true);
+
+    expect(
+      recordInKindSchema.safeParse({
+        source: 'aarat',
+        commodityCode: 'COM-001',
+        qty: 1,
+        unit: 'Bag',
+        valueAmount: 4800,
+        date: '2026-12-20',
+      }).success,
+    ).toBe(false);
+
+    // In-kind Store product & Manual custom item
+    expect(
+      recordInKindSchema.safeParse({
+        source: 'store',
+        productCode: 'PRD-001',
+        qty: 2,
+        unit: 'Bag',
+        valueAmount: 9000,
+        date: '2026-12-20',
+      }).success,
+    ).toBe(true);
+
+    expect(
+      recordInKindSchema.safeParse({
+        source: 'manual',
+        itemName: '50kg Wheat Bag (Home)',
+        qty: 1,
+        unit: 'Bag',
+        valueAmount: 4500,
+        date: '2026-12-20',
+      }).success,
+    ).toBe(true);
+
+    expect(
+      recordInKindSchema.safeParse({
+        source: 'manual',
+        itemName: '',
+        qty: 1,
+        unit: 'Bag',
+        valueAmount: 4500,
+        date: '2026-12-20',
+      }).success,
+    ).toBe(false);
+
+    // Monthly salary batch & adjustments
+    expect(
+      postMonthlySalariesSchema.safeParse({
+        salaryMonth: '2026-12',
+        date: '2026-12-30',
+        items: [{ employeeCode: 'EMP-001', amount: 35000, bonus: 2000, deduction: 500 }],
+      }).success,
+    ).toBe(true);
+
+    expect(
+      recordAdjustmentSchema.safeParse({
+        type: 'Bonus',
+        amount: 3000,
+        date: '2026-12-25',
+        description: 'Harvest overtime bonus',
+      }).success,
+    ).toBe(true);
+  });
+
+  it('validates Arhat Farmer Advances (Cash + Store Seed/Fertilizer/Pesticide), Recovery, and Unified Store+Aarat Sales', () => {
+    const frmAdvOpen = createFarmerSchema.safeParse({
+      name: 'Haji Boota',
+      phone: '0300-4455661',
+      village: 'Chak 18/GD',
+      openingBalanceType: 'advance',
+      openingBalance: 45000,
+    });
+    expect(frmAdvOpen.success).toBe(true);
+
+    // Mixed Cash + Store Seed & Fertilizer advance
+    expect(
+      saveFarmerAdvanceSchema.safeParse({
+        date: '2026-12-20',
+        seasonLabel: 'Wheat 2026',
+        cashAmount: 25000,
+        paymentMethod: 'Cash',
+        items: [
+          {
+            source: 'store',
+            productCode: 'PRD-001',
+            unit: 'Bag',
+            qty: 4,
+            unitRate: 4650,
+          },
+          {
+            source: 'manual',
+            itemName: 'Tractor Ploughing Rent',
+            unit: 'Acre',
+            qty: 3,
+            unitRate: 2500,
+          },
+        ],
+      }).success,
+    ).toBe(true);
+
+    // Reject empty advance slip (neither cash nor items)
+    expect(
+      saveFarmerAdvanceSchema.safeParse({
+        date: '2026-12-20',
+        cashAmount: 0,
+        items: [],
+      }).success,
+    ).toBe(false);
+
+    // Cash recovery from over-advanced farmer
+    expect(
+      recordFarmerRecoverySchema.safeParse({
+        amount: 10000,
+        date: '2026-12-25',
+        method: 'Cash',
+        reference: 'REC-01',
+      }).success,
+    ).toBe(true);
+
+    // Unified Sale containing both Store Product & Aarat Crop
+    expect(
+      saveSaleSchema.safeParse({
+        isoDate: '2026-12-28',
+        customerCode: 'CUS-001',
+        items: [
+          { itemSource: 'store', productCode: 'PRD-001', qty: 5, unit: 'Bag', rate: 4650 },
+          { itemSource: 'aarat', commodityCode: 'CMD-101', qty: 80, unit: 'Mann', rate: 4300 },
+        ],
+        shippingFee: 1500,
+        receivedAmount: 200000,
+        status: 'Posted',
+      }).success,
+    ).toBe(true);
+
+    // Reject invalid unit on Aarat crop sale line
+    expect(
+      saveSaleSchema.safeParse({
+        isoDate: '2026-12-28',
+        isWalkIn: true,
+        items: [{ itemSource: 'aarat', commodityCode: 'CMD-101', qty: 10, unit: 'Bag', rate: 4000 }],
+      }).success,
+    ).toBe(false);
+
+    // Farmer sale (Store / Aarat items taken by an Aarat Farmer)
+    expect(
+      saveSaleSchema.safeParse({
+        isoDate: '2026-12-29',
+        buyerType: 'farmer',
+        farmerCode: 'FRM-001',
+        items: [
+          { itemSource: 'store', productCode: 'PRD-001', qty: 3, unit: 'Bag', rate: 4650 },
+        ],
+        receivedAmount: 2000,
+        status: 'Posted',
+      }).success,
+    ).toBe(true);
+
+    // Reject Farmer sale missing farmerCode
+    expect(
+      saveSaleSchema.safeParse({
+        isoDate: '2026-12-29',
+        buyerType: 'farmer',
+        items: [
+          { itemSource: 'store', productCode: 'PRD-001', qty: 1, unit: 'Bag', rate: 4650 },
+        ],
+      }).success,
+    ).toBe(false);
+
+    // Cash-only issuance to Farmer from Sale form (0 items + cashGiven > 0)
+    expect(
+      saveSaleSchema.safeParse({
+        isoDate: '2026-12-30',
+        buyerType: 'farmer',
+        farmerCode: 'FRM-001',
+        items: [],
+        cashGiven: 15000,
+        cashGivenNotes: 'Wheat harvest advance',
+        status: 'Posted',
+      }).success,
+    ).toBe(true);
+
+    // Customer sale with items + cash given together
+    expect(
+      saveSaleSchema.safeParse({
+        isoDate: '2026-12-30',
+        buyerType: 'customer',
+        customerCode: 'CUS-001',
+        items: [{ itemSource: 'store', productCode: 'PRD-001', qty: 2, unit: 'Bag', rate: 4650 }],
+        cashGiven: 3000,
+        cashGivenNotes: 'Urgent diesel expense',
+        status: 'Posted',
+      }).success,
+    ).toBe(true);
+
+    // Reject cashGiven on Walk-in sale (requires Khata account)
+    expect(
+      saveSaleSchema.safeParse({
+        isoDate: '2026-12-30',
+        buyerType: 'walkin',
+        items: [],
+        cashGiven: 1000,
+      }).success,
+    ).toBe(false);
+  });
+
+  it('validates Branch Management creation, transfers/requests, and payments', () => {
+    expect(
+      createBranchSchema.safeParse({
+        name: 'Chak 18 Outlet',
+        managerName: 'Muhammad Zubair',
+        phone: '0300-5551234',
+        address: 'Chak 18 SB, Sargodha',
+        openingBalanceType: 'receivable',
+        openingBalance: 25000,
+      }).success,
+    ).toBe(true);
+
+    expect(
+      createBranchTransferSchema.safeParse({
+        date: '2026-12-30',
+        fulfillNow: true,
+        items: [{ productCode: 'PRD-001', qty: 10, rate: 4500 }],
+        reason: 'Customer urgent order at Main Store',
+      }).success,
+    ).toBe(true);
+
+    expect(
+      createBranchTransferSchema.safeParse({
+        date: '2026-12-30',
+        fulfillNow: false,
+        items: [],
+      }).success,
+    ).toBe(false);
+
+    expect(
+      branchPaymentSchema.safeParse({
+        amount: 30000,
+        date: '2026-12-30',
+        method: 'Bank Transfer',
+        reference: 'HBL-442',
+      }).success,
+    ).toBe(true);
   });
 });

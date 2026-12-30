@@ -29,6 +29,16 @@ export interface AaratSaleDto {
   payments: AaratPaymentDto[];
 }
 
+export interface AaratSaleListSummary {
+  total: number;
+  received: number;
+  remaining: number;
+  totalMann: number;
+  totalKg: number;
+  commodities: string[];
+  customers: string[];
+}
+
 export interface StoredAaratSaleHeader {
   id: string;
   saleNo: string;

@@ -14,6 +14,7 @@ import {
 } from 'drizzle-orm/pg-core';
 import { users } from './core.schema.js';
 import { customers } from './customers.schema.js';
+import { aaratCommodities, aaratFarmers } from './aarat.schema.js';
 
 export const storeSuppliers = pgTable(
   'store_suppliers',
@@ -102,7 +103,7 @@ export const storeStockMovements = pgTable(
     check('store_mov_bal_non_neg', sql`${table.balanceAfter} >= 0`),
     check(
       'store_mov_type_check',
-      sql`${table.type} IN ('Purchase', 'Sale', 'Adjustment', 'Reversal', 'Opening')`,
+      sql`${table.type} IN ('Purchase', 'Sale', 'Adjustment', 'Reversal', 'Opening', 'Payroll', 'Aarat Advance', 'Branch Dispatch', 'Branch Return')`,
     ),
     index('store_mov_product_idx').on(table.productId, table.createdAt),
     index('store_mov_ref_idx').on(table.referenceNo),
@@ -180,8 +181,10 @@ export const storeSales = pgTable(
     id: uuid('id').defaultRandom().primaryKey(),
     saleNo: varchar('sale_no', { length: 32 }).notNull().unique(),
     saleDate: date('sale_date').notNull(),
+    buyerType: varchar('buyer_type', { length: 16 }).notNull().default('customer'),
     isWalkIn: boolean('is_walk_in').notNull().default(false),
     customerId: uuid('customer_id').references(() => customers.id, { onDelete: 'restrict' }),
+    farmerId: uuid('farmer_id').references(() => aaratFarmers.id, { onDelete: 'restrict' }),
     customerCode: varchar('customer_code', { length: 24 }).notNull(),
     customerName: varchar('customer_name', { length: 140 }).notNull(),
     customerPhone: varchar('customer_phone', { length: 30 }).notNull().default(''),
@@ -189,7 +192,12 @@ export const storeSales = pgTable(
     subtotal: numeric('subtotal', { precision: 14, scale: 2 }).notNull().default('0.00'),
     discount: numeric('discount', { precision: 14, scale: 2 }).notNull().default('0.00'),
     shippingFee: numeric('shipping_fee', { precision: 14, scale: 2 }).notNull().default('0.00'),
+    cashGiven: numeric('cash_given', { precision: 14, scale: 2 }).notNull().default('0.00'),
+    cashGivenNotes: varchar('cash_given_notes', { length: 240 }),
     totalAmount: numeric('total_amount', { precision: 14, scale: 2 }).notNull().default('0.00'),
+    saleDivision: varchar('sale_division', { length: 16 }).notNull().default('store'),
+    storePortion: numeric('store_portion', { precision: 14, scale: 2 }).notNull().default('0.00'),
+    aaratPortion: numeric('aarat_portion', { precision: 14, scale: 2 }).notNull().default('0.00'),
     advanceApplied: numeric('advance_applied', { precision: 14, scale: 2 })
       .notNull()
       .default('0.00'),
@@ -210,12 +218,18 @@ export const storeSales = pgTable(
   },
   (table) => [
     check('store_sale_ship_non_neg', sql`${table.shippingFee} >= 0`),
+    check('store_sale_cash_given_non_neg', sql`${table.cashGiven} >= 0`),
     check('store_sale_total_non_neg', sql`${table.totalAmount} >= 0`),
+    check('store_sale_div_check', sql`${table.saleDivision} IN ('store', 'aarat', 'mixed')`),
+    check('store_sale_store_portion_non_neg', sql`${table.storePortion} >= 0`),
+    check('store_sale_aarat_portion_non_neg', sql`${table.aaratPortion} >= 0`),
     check('store_sale_adv_non_neg', sql`${table.advanceApplied} >= 0`),
     check('store_sale_rec_non_neg', sql`${table.receivedAmount} >= 0`),
     check('store_sale_rec_lte_total', sql`${table.receivedAmount} <= ${table.totalAmount}`),
     check('store_sale_status_check', sql`${table.status} IN ('Draft', 'Posted', 'Reversed')`),
+    check('store_sale_buyer_type_check', sql`${table.buyerType} IN ('customer', 'walkin', 'farmer')`),
     index('store_sale_customer_idx').on(table.customerId),
+    index('store_sale_farmer_idx').on(table.farmerId),
     index('store_sale_date_idx').on(table.saleDate),
     index('store_sale_status_idx').on(table.status),
   ],
@@ -228,23 +242,33 @@ export const storeSaleItems = pgTable(
     saleId: uuid('sale_id')
       .notNull()
       .references(() => storeSales.id, { onDelete: 'cascade' }),
-    productId: uuid('product_id')
-      .notNull()
-      .references(() => storeProducts.id, { onDelete: 'restrict' }),
+    itemSource: varchar('item_source', { length: 12 }).notNull().default('store'),
+    productId: uuid('product_id').references(() => storeProducts.id, { onDelete: 'restrict' }),
     productCode: varchar('product_code', { length: 32 }).notNull(),
+    commodityId: uuid('commodity_id').references(() => aaratCommodities.id, {
+      onDelete: 'restrict',
+    }),
+    commodityCode: varchar('commodity_code', { length: 32 }),
     productName: varchar('product_name', { length: 140 }).notNull(),
     category: varchar('category', { length: 40 }).notNull(),
     packing: varchar('packing', { length: 60 }).notNull(),
     unit: varchar('unit', { length: 24 }).notNull(),
-    qty: numeric('qty', { precision: 14, scale: 3 }).notNull(),
+    qty: numeric('qty', { precision: 14, scale: 4 }).notNull(),
+    qtyInMann: numeric('qty_in_mann', { precision: 14, scale: 4 }),
     rate: numeric('rate', { precision: 14, scale: 2 }).notNull(),
     discount: numeric('discount', { precision: 14, scale: 2 }).notNull().default('0.00'),
     lineTotal: numeric('line_total', { precision: 14, scale: 2 }).notNull(),
   },
   (table) => [
+    check('store_sale_item_source_check', sql`${table.itemSource} IN ('store', 'aarat')`),
+    check(
+      'store_sale_item_ref_check',
+      sql`(${table.itemSource} = 'store' AND ${table.productId} IS NOT NULL) OR (${table.itemSource} = 'aarat' AND ${table.commodityId} IS NOT NULL AND ${table.unit} IN ('Mann', 'kg'))`,
+    ),
     check('store_sale_item_qty_pos', sql`${table.qty} > 0`),
     check('store_sale_item_rate_non_neg', sql`${table.rate} >= 0`),
     index('store_sale_items_sale_idx').on(table.saleId),
+    index('store_sale_items_cmd_idx').on(table.commodityId),
   ],
 );
 

@@ -22,6 +22,11 @@ import {
   toQtyNumber,
 } from '../../../shared/money/money.js';
 import { nextDocumentSequence } from '../../../shared/numbering/sequence.js';
+import {
+  paginateArray,
+  type PageSizeLimit,
+  type PaginatedResult,
+} from '../../../shared/pagination/pagination.js';
 import { formatDisplayDate, resolveDocumentIsoDate, toIsoDate } from '../../../shared/types/common.js';
 import { DrizzleCommoditiesRepository } from '../commodities/commodities.repository.js';
 import { DrizzleFarmersRepository } from '../farmers/farmers.repository.js';
@@ -38,6 +43,7 @@ import type {
   AaratDeductionDto,
   AaratPaymentDto,
   AaratPurchaseDto,
+  AaratPurchaseListSummary,
   StoredAaratDeduction,
   StoredAaratFarmerPayment,
   StoredAaratPurchaseHeader,
@@ -85,6 +91,9 @@ function toAaratPurchaseDto(
     ratePer40Kg: toMoneyNumber(header.ratePer40Kg),
     grossAmount: toMoneyNumber(header.grossAmount),
     deductions: deductions.map(mapDeduction),
+    totalDeductions: toMoneyNumber(header.totalDeductions),
+    netPayable: toMoneyNumber(header.netPayable),
+    advanceAdjusted: toMoneyNumber(header.advanceAdjusted),
     paidAmount: toMoneyNumber(header.paidAmount),
     status: header.status,
     ...(header.vehicleRef ? { vehicleRef: header.vehicleRef } : {}),
@@ -101,7 +110,10 @@ export class AaratPurchasesService {
     this.repo = repo;
   }
 
-  async list(options?: { limit?: number; offset?: number }): Promise<AaratPurchaseDto[]> {
+  async list(options?: {
+    limit?: number | undefined;
+    offset?: number | undefined;
+  }): Promise<AaratPurchaseDto[]> {
     const { headers, deductionsByPurchaseId, paymentsByPurchaseId } = await this.repo.list(options);
     return headers.map((h) =>
       toAaratPurchaseDto(
@@ -110,6 +122,76 @@ export class AaratPurchasesService {
         paymentsByPurchaseId.get(h.id) ?? [],
       ),
     );
+  }
+
+  async listPaginated(options: {
+    page: number;
+    limit: PageSizeLimit;
+    search?: string | undefined;
+    commodity?: string | undefined;
+    farmer?: string | undefined;
+    paymentStatus?: string | undefined;
+    status?: string | undefined;
+    sortBy?: 'default' | 'net-desc' | 'rem-desc' | undefined;
+  }): Promise<PaginatedResult<AaratPurchaseDto, AaratPurchaseListSummary>> {
+    const all = await this.list();
+    const getTotals = (p: AaratPurchaseDto) => {
+      const ded = p.deductions.reduce((s, d) => s + d.amount, 0);
+      const net = Math.max(0, p.grossAmount - ded);
+      const advAdj = p.advanceAdjusted ?? 0;
+      const settled = advAdj + p.paidAmount;
+      const rem = Math.max(0, net - settled);
+      const payStatus = settled === 0 ? 'Unpaid' : rem === 0 ? 'Paid' : 'Partially Paid';
+      return { ded, net, advAdj, settled, rem, payStatus };
+    };
+
+    const active = all.filter((p) => p.status !== 'Reversed');
+    let totalNet = 0;
+    let totalPaid = 0;
+    let totalNetMann = 0;
+    active.forEach((p) => {
+      const t = getTotals(p);
+      totalNet += t.net;
+      totalPaid += t.settled;
+      totalNetMann += p.netWeightKg / 40;
+    });
+
+    const summary: AaratPurchaseListSummary = {
+      totalNet,
+      totalPaid,
+      remaining: Math.max(0, totalNet - totalPaid),
+      totalNetMann,
+      commodities: Array.from(new Set(all.map((p) => p.commodityName))),
+      farmers: Array.from(new Set(all.map((p) => p.farmerName))),
+    };
+
+    const q = (options.search ?? '').trim().toLowerCase();
+    const cmd = options.commodity ?? 'all';
+    const frm = options.farmer ?? 'all';
+    const payFilter = options.paymentStatus ?? 'all';
+    const stFilter = options.status ?? 'all';
+
+    let filtered = all.filter((p) => {
+      const t = getTotals(p);
+      const okQ =
+        !q ||
+        p.id.toLowerCase().includes(q) ||
+        p.farmerName.toLowerCase().includes(q) ||
+        p.commodityName.toLowerCase().includes(q);
+      const okC = cmd === 'all' || p.commodityName === cmd;
+      const okF = frm === 'all' || p.farmerName === frm;
+      const okP = payFilter === 'all' || t.payStatus === payFilter;
+      const okS = stFilter === 'all' || p.status === stFilter;
+      return okQ && okC && okF && okP && okS;
+    });
+
+    if (options.sortBy === 'net-desc') {
+      filtered = [...filtered].sort((a, b) => getTotals(b).net - getTotals(a).net);
+    } else if (options.sortBy === 'rem-desc') {
+      filtered = [...filtered].sort((a, b) => getTotals(b).rem - getTotals(a).rem);
+    }
+
+    return paginateArray(filtered, { page: options.page, limit: options.limit }, summary);
   }
 
   async getById(idOrNo: string): Promise<AaratPurchaseDto> {
@@ -268,19 +350,18 @@ export class AaratPurchasesService {
     }
 
     const deltaPayable = netPayableDec.minus(parseDecimal(existing.netPayable));
-    if (farmerChanged) {
-      if (compareDecimal(existing.netPayable, oldFarmer.currentPayable) > 0) {
-        throw new ConflictError(
-          `Cannot reassign farmer on ${existing.purchaseNo}: original farmer payable balance is lower than the bill amount.`,
-        );
-      }
-    } else if (!deltaPayable.isZero()) {
-      const candidatePayable = addMoney(oldFarmer.currentPayable, deltaPayable);
-      if (candidatePayable.lt(0)) {
-        throw new ConflictError(
-          `Cannot edit ${existing.purchaseNo}: resulting farmer payable balance cannot be negative.`,
-        );
-      }
+    const oldBalanceWithoutBill = subMoney(oldFarmer.currentPayable, existing.netPayable);
+    let nextAdvanceAdjustedStr = '0.00';
+    if (input.adjustAgainstAdvance) {
+      const priorAdv = farmerChanged
+        ? parseDecimal(newFarmer.currentPayable).lt(0)
+          ? parseDecimal(newFarmer.currentPayable).abs()
+          : parseDecimal(0)
+        : oldBalanceWithoutBill.lt(0)
+          ? oldBalanceWithoutBill.abs()
+          : parseDecimal(0);
+      const maxRoom = subMoney(netPayableDec, existing.paidAmount);
+      nextAdvanceAdjustedStr = toDbMoney(maxRoom.lte(priorAdv) ? maxRoom : priorAdv);
     }
 
     const purchaseDate = resolveDocumentIsoDate(input.isoDate, input.date);
@@ -379,6 +460,7 @@ export class AaratPurchasesService {
         grossAmount: grossAmountStr,
         totalDeductions: totalDeductionsStr,
         netPayable: netPayableStr,
+        advanceAdjusted: nextAdvanceAdjustedStr,
         paidAmount: existing.paidAmount,
         status: 'Posted',
         vehicleRef: input.vehicleRef ?? null,
@@ -391,7 +473,6 @@ export class AaratPurchasesService {
 
     const txTime = new Date(`${purchaseDate}T12:00:00Z`);
     if (farmerChanged) {
-      const nextOldBal = toDbMoney(subMoney(oldFarmer.currentPayable, existing.netPayable));
       await txFarmersRepo.createKhataEntry({
         farmerId: oldFarmer.id,
         entryDate: purchaseDate,
@@ -401,43 +482,44 @@ export class AaratPurchasesService {
         deductions: '0.00',
         debit: existing.netPayable,
         credit: '0.00',
-        runningBalance: nextOldBal,
+        runningBalance: '0.00',
         method: null,
         recordedByName: actor.userName,
       });
-      await txFarmersRepo.updatePayableAndLastPurchase(oldFarmer.id, nextOldBal, txTime);
+      const finalOldBal = await txFarmersRepo.resequenceKhataBalances(oldFarmer.id);
+      await txFarmersRepo.updatePayableAndLastPurchase(oldFarmer.id, finalOldBal, txTime);
 
-      const nextNewBal = toDbMoney(addMoney(newFarmer.currentPayable, netPayableStr));
       await txFarmersRepo.createKhataEntry({
         farmerId: newFarmer.id,
         entryDate: purchaseDate,
         referenceNo: existing.purchaseNo,
         entryType: 'Purchase',
-        description: `Aarat purchase ${existing.purchaseNo} — ${newCommodity.name} (${netWtStr} kg)`,
+        description: `Crop arrival ${existing.purchaseNo} — ${newCommodity.name} (${netWtStr} kg)`,
         deductions: totalDeductionsStr,
         debit: '0.00',
         credit: netPayableStr,
-        runningBalance: nextNewBal,
+        runningBalance: '0.00',
         method: null,
         recordedByName: actor.userName,
       });
-      await txFarmersRepo.updatePayableAndLastPurchase(newFarmer.id, nextNewBal, txTime);
+      const finalNewBal = await txFarmersRepo.resequenceKhataBalances(newFarmer.id);
+      await txFarmersRepo.updatePayableAndLastPurchase(newFarmer.id, finalNewBal, txTime);
     } else if (!deltaPayable.isZero()) {
-      const nextBal = toDbMoney(addMoney(oldFarmer.currentPayable, deltaPayable));
       await txFarmersRepo.createKhataEntry({
         farmerId: oldFarmer.id,
         entryDate: purchaseDate,
         referenceNo: existing.purchaseNo,
         entryType: 'Adjustment',
-        description: `Edited Aarat purchase ${existing.purchaseNo} (net payable ${existing.netPayable} -> ${netPayableStr})`,
+        description: `Edited crop arrival ${existing.purchaseNo} (net value ${existing.netPayable} -> ${netPayableStr})`,
         deductions: '0.00',
         debit: deltaPayable.lt(0) ? toDbMoney(deltaPayable.abs()) : '0.00',
         credit: deltaPayable.gt(0) ? toDbMoney(deltaPayable) : '0.00',
-        runningBalance: nextBal,
+        runningBalance: '0.00',
         method: null,
         recordedByName: actor.userName,
       });
-      await txFarmersRepo.updatePayableAndLastPurchase(oldFarmer.id, nextBal, txTime);
+      const finalOldBal = await txFarmersRepo.resequenceKhataBalances(oldFarmer.id);
+      await txFarmersRepo.updatePayableAndLastPurchase(oldFarmer.id, finalOldBal, txTime);
     }
 
     const payments = await txPurchasesRepo.listPaymentsByPurchaseId(saved.header.id);
@@ -528,6 +610,7 @@ export class AaratPurchasesService {
         grossAmount: grossAmountStr,
         totalDeductions: totalDeductionsStr,
         netPayable: netPayableStr,
+        advanceAdjusted: '0.00',
         paidAmount: '0.00',
         status: 'Draft' as const,
         vehicleRef: input.vehicleRef ?? null,
@@ -552,10 +635,20 @@ export class AaratPurchasesService {
     }
 
     // Status === 'Posted'
+    const priorBalDec = parseDecimal(farmer.currentPayable);
+    const priorAdvanceAvail = priorBalDec.lt(0) ? priorBalDec.abs() : parseDecimal(0);
+    const advanceAdjustedDec = input.adjustAgainstAdvance
+      ? netPayableDec.lte(priorAdvanceAvail)
+        ? netPayableDec
+        : priorAdvanceAvail
+      : parseDecimal(0);
+    const advanceAdjustedStr = toDbMoney(advanceAdjustedDec);
+    const netSettlementDue = subMoney(netPayableDec, advanceAdjustedDec);
+
     const paidAmountStr = toDbMoney(input.paidAmount, 'paidAmount');
-    if (compareDecimal(paidAmountStr, netPayableStr) > 0) {
+    if (parseDecimal(paidAmountStr).gt(netSettlementDue)) {
       throw new ValidationError(
-        `Paid amount (PKR ${paidAmountStr}) cannot exceed net payable (PKR ${netPayableStr}).`,
+        `Paid amount (PKR ${paidAmountStr}) exceeds remaining payable after prior advance adjustment (PKR ${toDbMoney(netSettlementDue)}).`,
       );
     }
 
@@ -577,6 +670,7 @@ export class AaratPurchasesService {
       grossAmount: grossAmountStr,
       totalDeductions: totalDeductionsStr,
       netPayable: netPayableStr,
+      advanceAdjusted: advanceAdjustedStr,
       paidAmount: paidAmountStr,
       status: 'Posted' as const,
       vehicleRef: input.vehicleRef ?? null,
@@ -631,27 +725,27 @@ export class AaratPurchasesService {
       createdByUserId: actor.userId,
     });
 
-    // Farmer Khata credit for netPayable
-    const balAfterBill = toDbMoney(addMoney(farmer.currentPayable, netPayableStr));
+    // Farmer Khata credit for netPayable (reconciles directly against prior advances)
     await txFarmersRepo.createKhataEntry({
       farmerId: farmer.id,
       entryDate: purchaseDate,
       referenceNo: purchaseNo,
       entryType: 'Purchase',
-      description: `Aarat purchase ${purchaseNo} — ${commodity.name} (${addedMannStr} Mann net)`,
+      description:
+        compareDecimal(advanceAdjustedStr, 0) > 0
+          ? `Crop arrival ${purchaseNo} — ${commodity.name} (${addedMannStr} Mann net · PKR ${advanceAdjustedStr} prior advance settled)`
+          : `Crop arrival ${purchaseNo} — ${commodity.name} (${addedMannStr} Mann net)`,
       deductions: totalDeductionsStr,
       debit: '0.00',
       credit: netPayableStr,
-      runningBalance: balAfterBill,
+      runningBalance: '0.00',
       method: null,
       recordedByName: actor.userName,
     });
 
-    let finalPayable = balAfterBill;
     if (compareDecimal(paidAmountStr, 0) > 0) {
       const paymentNo = await nextDocumentSequence(tx, 'PAY', { padLength: 4 });
       const ref = input.paymentReference || paymentNo;
-      finalPayable = toDbMoney(subMoney(balAfterBill, paidAmountStr));
 
       await txFarmersRepo.createPayment({
         paymentNo,
@@ -675,12 +769,13 @@ export class AaratPurchasesService {
         deductions: '0.00',
         debit: paidAmountStr,
         credit: '0.00',
-        runningBalance: finalPayable,
+        runningBalance: '0.00',
         method: input.paymentMethod,
         recordedByName: actor.userName,
       });
     }
 
+    const finalPayable = await txFarmersRepo.resequenceKhataBalances(farmer.id);
     await txFarmersRepo.updatePayableAndLastPurchase(
       farmer.id,
       finalPayable,
@@ -709,10 +804,13 @@ export class AaratPurchasesService {
         );
       }
 
-      const remaining = subMoney(header.netPayable, header.paidAmount);
+      const remaining = subMoney(
+        subMoney(header.netPayable, header.advanceAdjusted),
+        header.paidAmount,
+      );
       if (compareDecimal(amountStr, remaining) > 0) {
         throw new ConflictError(
-          `Payment of PKR ${amountStr} exceeds remaining net payable of PKR ${toDbMoney(remaining)}.`,
+          `Payment of PKR ${amountStr} exceeds remaining payable after advance settlement of PKR ${toDbMoney(remaining)}.`,
         );
       }
 
@@ -721,7 +819,7 @@ export class AaratPurchasesService {
       if (!farmer) {
         throw new NotFoundError('Farmer not found.');
       }
-      if (compareDecimal(amountStr, farmer.currentPayable) > 0) {
+      if (parseDecimal(farmer.currentPayable).lt(parseDecimal(amountStr))) {
         throw new ConflictError('Payment exceeds farmer payable balance.');
       }
 
@@ -744,7 +842,6 @@ export class AaratPurchasesService {
       const nextPaid = toDbMoney(addMoney(header.paidAmount, amountStr));
       const updatedHeader = await txRepo.updatePaidAmount(header.id, nextPaid);
 
-      const nextPayable = toDbMoney(subMoney(farmer.currentPayable, amountStr));
       await txFarmersRepo.createKhataEntry({
         farmerId: farmer.id,
         entryDate: input.date,
@@ -754,11 +851,12 @@ export class AaratPurchasesService {
         deductions: '0.00',
         debit: amountStr,
         credit: '0.00',
-        runningBalance: nextPayable,
+        runningBalance: '0.00',
         method: input.method,
         recordedByName: actor.userName,
       });
 
+      const nextPayable = await txFarmersRepo.resequenceKhataBalances(farmer.id);
       await txFarmersRepo.updatePayableAndLastPurchase(
         farmer.id,
         nextPayable,
@@ -808,11 +906,6 @@ export class AaratPurchasesService {
       }
 
       const unpaid = subMoney(header.netPayable, header.paidAmount);
-      if (compareDecimal(unpaid, farmer.currentPayable) > 0) {
-        throw new ConflictError(
-          `Cannot reverse ${header.purchaseNo}: farmer payable balance is lower than unpaid bill amount.`,
-        );
-      }
 
       const nextAvailMann = toDbMann(parseDecimal(commodity.availMann).minus(addedMann));
       await txCommoditiesRepo.updateStockAndAvgRate(
@@ -838,20 +931,20 @@ export class AaratPurchasesService {
 
       if (compareDecimal(unpaid, 0) > 0) {
         const unpaidStr = toDbMoney(unpaid);
-        const nextPayable = toDbMoney(subMoney(farmer.currentPayable, unpaidStr));
         await txFarmersRepo.createKhataEntry({
           farmerId: farmer.id,
           entryDate: todayIso,
           referenceNo: header.purchaseNo,
           entryType: 'Reversal',
-          description: `Reversal of Aarat purchase ${header.purchaseNo}: ${reason}`,
+          description: `Reversal of crop arrival ${header.purchaseNo}: ${reason}`,
           deductions: '0.00',
           debit: unpaidStr,
           credit: '0.00',
-          runningBalance: nextPayable,
+          runningBalance: '0.00',
           method: null,
           recordedByName: actor.userName,
         });
+        const nextPayable = await txFarmersRepo.resequenceKhataBalances(farmer.id);
         await txFarmersRepo.updatePayableAndLastPurchase(farmer.id, nextPayable, new Date());
       }
 
@@ -899,22 +992,12 @@ export class AaratPurchasesService {
           );
         }
 
-        const unpaid = subMoney(header.netPayable, header.paidAmount);
-        if (compareDecimal(unpaid, farmer.currentPayable) > 0) {
-          throw new ConflictError(
-            `Cannot delete ${header.purchaseNo}: farmer payable balance is lower than unpaid bill amount.`,
-          );
-        }
-
         const nextAvailMann = toDbMann(parseDecimal(commodity.availMann).minus(addedMann));
         const removedRate = addedMann.gt(0) ? parseDecimal(header.grossAmount).div(addedMann) : parseDecimal(0);
         const nextAvgRate = toDbMoney(
           revertWeightedAverageCost(commodity.availMann, commodity.avgRatePerMann, addedMann, removedRate),
         );
         await txCommoditiesRepo.updateStockAndAvgRate(commodity.id, nextAvailMann, nextAvgRate);
-
-        const nextPayable = toDbMoney(subMoney(farmer.currentPayable, unpaid));
-        await txFarmersRepo.updatePayableAndLastPurchase(farmer.id, nextPayable, new Date());
       }
 
       const deletedPayRefs = await txFarmersRepo.deletePaymentsByPurchaseId(header.id);
@@ -945,6 +1028,8 @@ export class AaratPurchasesService {
         header.purchaseNo,
         deletedPayRefs,
       );
+      const finalBal = await txFarmersRepo.resequenceKhataBalances(farmer.id);
+      await txFarmersRepo.updatePayableAndLastPurchase(farmer.id, finalBal, new Date());
       await txRepo.deleteById(header.id);
 
       return { deletedId: header.purchaseNo };

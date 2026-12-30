@@ -52,6 +52,8 @@ describe('Frontend-backend compatibility normalization & invariants', () => {
       subtotalStr: '2000.00',
       discountStr: '150.00',
       shippingFeeStr: '0.00',
+      goodsTotalStr: '1850.00',
+      cashGivenStr: '0.00',
       totalAmountStr: '1850.00',
     });
 
@@ -65,7 +67,26 @@ describe('Frontend-backend compatibility normalization & invariants', () => {
       subtotalStr: '2000.00',
       discountStr: '150.00',
       shippingFeeStr: '0.00',
+      goodsTotalStr: '1850.00',
+      cashGivenStr: '0.00',
       totalAmountStr: '1850.00',
+    });
+
+    // Case 3: Includes shippingFee and cashGiven cleanly in totalAmountStr while keeping goodsTotalStr separate
+    const withCashGivenResult = computeStoreSaleSummary({
+      grossLines: ['2000.00'],
+      lineDiscounts: ['0.00'],
+      clientDiscount: 0,
+      shippingFee: 250,
+      cashGiven: 5000,
+    });
+    expect(withCashGivenResult).toEqual({
+      subtotalStr: '2000.00',
+      discountStr: '0.00',
+      shippingFeeStr: '250.00',
+      goodsTotalStr: '2250.00',
+      cashGivenStr: '5000.00',
+      totalAmountStr: '7250.00',
     });
 
     // Case 3: Rejects total discount exceeding gross subtotal

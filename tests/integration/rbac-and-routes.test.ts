@@ -16,9 +16,13 @@ describe('Protected routes & API security boundary', () => {
     { method: 'get', path: '/api/v1/khata/customers' },
     { method: 'get', path: '/api/v1/khata/suppliers' },
     { method: 'get', path: '/api/v1/aarat/farmers' },
+    { method: 'get', path: '/api/v1/aarat/farmers/advances' },
     { method: 'get', path: '/api/v1/aarat/commodities' },
     { method: 'get', path: '/api/v1/aarat/purchases' },
     { method: 'get', path: '/api/v1/aarat/sales' },
+    { method: 'get', path: '/api/v1/payroll/employees' },
+    { method: 'get', path: '/api/v1/branches' },
+    { method: 'get', path: '/api/v1/branches/stock-availability' },
     { method: 'post', path: '/api/v1/attachments/upload-url' },
   ];
 

@@ -13,6 +13,16 @@ async function main(): Promise<void> {
 
   await db.execute(sql.raw(`
     TRUNCATE TABLE
+      branch_khata_entries,
+      branch_payments,
+      branch_stock_transfer_items,
+      branch_stock_transfers,
+      branch_stock_balances,
+      payroll_entries,
+      payroll_employees,
+      branches,
+      aarat_farmer_advance_items,
+      aarat_farmer_advances,
       aarat_sales,
       aarat_purchase_deductions,
       aarat_purchases,

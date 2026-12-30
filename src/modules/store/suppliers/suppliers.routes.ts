@@ -1,12 +1,13 @@
 import { Router } from 'express';
 import { optionalIdempotency } from '../../../core/middleware/idempotency.js';
 import { validateBody, validateParams, validateQuery } from '../../../core/middleware/validate.js';
-import { paginationQuerySchema } from '../../../shared/pagination/pagination.js';
 import { SuppliersController } from './suppliers.controller.js';
 import {
   createSupplierSchema,
+  listSuppliersQuerySchema,
   makeSupplierPaymentSchema,
   supplierCodeParamSchema,
+  supplierLedgerQuerySchema,
   supplierPaymentIdParamSchema,
   supplierPaymentParamSchema,
   updateSupplierSchema,
@@ -17,7 +18,7 @@ export function createSuppliersRouter(service: SuppliersService = defaultSupplie
   const router = Router();
   const controller = new SuppliersController(service);
 
-  router.get('/', validateQuery(paginationQuerySchema), controller.list);
+  router.get('/', validateQuery(listSuppliersQuerySchema), controller.list);
   router.post('/', optionalIdempotency, validateBody(createSupplierSchema), controller.create);
   router.get('/:codeOrName', validateParams(supplierCodeParamSchema), controller.getOne);
   router.put(
@@ -38,7 +39,12 @@ export function createSuppliersRouter(service: SuppliersService = defaultSupplie
     validateBody(makeSupplierPaymentSchema),
     controller.makePayment,
   );
-  router.get('/:code/ledger', validateParams(supplierPaymentParamSchema), controller.getLedger);
+  router.get(
+    '/:code/ledger',
+    validateParams(supplierPaymentParamSchema),
+    validateQuery(supplierLedgerQuerySchema),
+    controller.getLedger,
+  );
   router.delete('/:code', validateParams(supplierPaymentParamSchema), controller.remove);
   router.put(
     '/:code/payments/:paymentNo',

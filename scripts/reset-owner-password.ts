@@ -14,8 +14,8 @@ async function main(): Promise<void> {
     throw new Error('Missing database URL, owner identity, or new password.');
   }
 
-  if (password.length < 12) {
-    throw new Error('Password must be at least 12 characters.');
+  if (password.length < 8) {
+    throw new Error('Password must be at least 8 characters.');
   }
 
   const db = getDb();
@@ -29,7 +29,7 @@ async function main(): Promise<void> {
       .where(sql`lower(${users.identity}) = ${identity}`)
       .limit(2);
 
-    if (matches.length !== 1) {
+    if (matches.length !== 1 || !matches[0]) {
       throw new Error('Expected exactly one matching owner account.');
     }
 

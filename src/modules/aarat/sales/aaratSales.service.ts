@@ -18,6 +18,11 @@ import {
   toMoneyNumber,
 } from '../../../shared/money/money.js';
 import { nextDocumentSequence } from '../../../shared/numbering/sequence.js';
+import {
+  paginateArray,
+  type PageSizeLimit,
+  type PaginatedResult,
+} from '../../../shared/pagination/pagination.js';
 import { formatDisplayDate, resolveDocumentIsoDate, toIsoDate } from '../../../shared/types/common.js';
 import { DrizzleCustomersRepository } from '../../store/customers/customers.repository.js';
 import type { StoredCustomer } from '../../store/customers/customers.types.js';
@@ -30,6 +35,7 @@ import {
 import type { AaratSalePaymentInput, SaveAaratSaleInput } from './aaratSales.schema.js';
 import type {
   AaratSaleDto,
+  AaratSaleListSummary,
   StoredAaratCustomerPayment,
   StoredAaratSaleHeader,
 } from './aaratSales.types.js';
@@ -121,9 +127,76 @@ export class AaratSalesService {
     this.repo = repo;
   }
 
-  async list(options?: { limit?: number; offset?: number }): Promise<AaratSaleDto[]> {
+  async list(options?: {
+    limit?: number | undefined;
+    offset?: number | undefined;
+  }): Promise<AaratSaleDto[]> {
     const { headers, paymentsBySaleId } = await this.repo.list(options);
     return headers.map((h) => toAaratSaleDto(h, paymentsBySaleId.get(h.id) ?? []));
+  }
+
+  async listPaginated(options: {
+    page: number;
+    limit: PageSizeLimit;
+    search?: string | undefined;
+    commodity?: string | undefined;
+    customer?: string | undefined;
+    paymentStatus?: string | undefined;
+    status?: string | undefined;
+    sortBy?: 'newest' | 'highest' | 'remaining' | undefined;
+  }): Promise<PaginatedResult<AaratSaleDto, AaratSaleListSummary>> {
+    const all = await this.list();
+    const active = all.filter((s) => s.status !== 'Reversed');
+    const total = active.reduce((acc, s) => acc + s.totalAmount, 0);
+    const received = active.reduce((acc, s) => acc + s.receivedAmount, 0);
+    const totalMann = active.reduce((acc, s) => acc + s.qtyInMann, 0);
+
+    const summary: AaratSaleListSummary = {
+      total,
+      received,
+      remaining: Math.max(0, total - received),
+      totalMann,
+      totalKg: Math.round(totalMann * 40),
+      commodities: Array.from(new Set(all.map((s) => s.commodityName))),
+      customers: Array.from(new Set(all.map((s) => s.customerName))),
+    };
+
+    const getPayStatus = (s: AaratSaleDto) => {
+      const rem = Math.max(0, s.totalAmount - s.receivedAmount);
+      if (s.receivedAmount === 0) return 'Unpaid';
+      if (rem === 0) return 'Paid';
+      return 'Partially Paid';
+    };
+
+    const q = (options.search ?? '').trim().toLowerCase();
+    const cmd = options.commodity ?? 'all';
+    const cust = options.customer ?? 'all';
+    const payFilter = options.paymentStatus ?? 'all';
+    const stFilter = options.status ?? 'all';
+
+    let filtered = all.filter((s) => {
+      const ps = getPayStatus(s);
+      const okQ =
+        !q ||
+        s.id.toLowerCase().includes(q) ||
+        s.customerName.toLowerCase().includes(q) ||
+        s.commodityName.toLowerCase().includes(q);
+      const okC = cmd === 'all' || s.commodityName === cmd;
+      const okCu = cust === 'all' || s.customerName === cust;
+      const okP = payFilter === 'all' || ps === payFilter;
+      const okS = stFilter === 'all' || s.status === stFilter;
+      return okQ && okC && okCu && okP && okS;
+    });
+
+    if (options.sortBy === 'highest') {
+      filtered = [...filtered].sort((a, b) => b.totalAmount - a.totalAmount);
+    } else if (options.sortBy === 'remaining') {
+      filtered = [...filtered].sort(
+        (a, b) => b.totalAmount - b.receivedAmount - (a.totalAmount - a.receivedAmount),
+      );
+    }
+
+    return paginateArray(filtered, { page: options.page, limit: options.limit }, summary);
   }
 
   async getById(idOrNo: string): Promise<AaratSaleDto> {

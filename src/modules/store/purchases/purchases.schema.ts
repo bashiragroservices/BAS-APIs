@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { paginationQuerySchema } from '../../../shared/pagination/pagination.js';
 import { isoDateSchema, paymentMethodSchema } from '../../../shared/types/common.js';
 
 export const purchaseIdParamSchema = z.object({
@@ -38,6 +39,13 @@ export const reversePurchaseSchema = z
   })
   .optional()
   .default({});
+
+export const listPurchasesQuerySchema = paginationQuerySchema.extend({
+  supplier: z.string().trim().max(140).optional().default('all'),
+  paymentStatus: z.string().trim().max(40).optional().default('all'),
+  status: z.string().trim().max(40).optional().default('all'),
+  sortBy: z.enum(['default', 'total-desc', 'remaining-desc']).optional().default('default'),
+});
 
 export type SavePurchaseInput = z.infer<typeof savePurchaseSchema>;
 export type PurchasePaymentInput = z.infer<typeof purchasePaymentSchema>;

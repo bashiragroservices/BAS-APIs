@@ -39,6 +39,7 @@ export interface DashboardSnapshotDto {
     todayFarmerPurchases: number;
     totalCommodityKg: number;
     farmerOutstanding: number;
+    farmerAdvancesReceivable: number;
   };
   chartSeries: Record<ChartPeriod, ChartDataPoint[]>;
   recentTransactions: DashboardTransactionRow[];
@@ -52,4 +53,5 @@ export interface NotificationItemDto {
   tone: 'error' | 'secondary' | 'tertiary';
   icon: string;
   read: boolean;
+  targetRoute?: string;
 }

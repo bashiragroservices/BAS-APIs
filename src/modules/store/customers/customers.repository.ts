@@ -17,14 +17,30 @@ import type {
   CreateCustomerPaymentRecord,
   CreateCustomerRecordInput,
   CustomerDivision,
+  CustomerListSummary,
   StoredCustomer,
   UpdateCustomerRecordInput,
 } from './customers.types.js';
 
+export interface CustomerListOptions {
+  search?: string | undefined;
+  division?: 'all' | 'store' | 'aarat' | undefined;
+  balance?: 'all' | 'outstanding' | 'advance' | 'zero' | undefined;
+  status?: 'all' | 'Active' | 'Inactive' | undefined;
+  date?: string | undefined;
+  limit?: number | undefined;
+  offset?: number | undefined;
+}
+
 export interface CustomersRepository {
   withTransaction<T>(fn: (txRepo: CustomersRepository) => Promise<T>): Promise<T>;
   getDbExecutor(): DbExecutor;
-  list(options?: { search?: string | undefined; limit?: number; offset?: number }): Promise<StoredCustomer[]>;
+  list(options?: CustomerListOptions): Promise<StoredCustomer[]>;
+  listPaginated(options: CustomerListOptions): Promise<{
+    rows: StoredCustomer[];
+    total: number;
+    summary: CustomerListSummary;
+  }>;
   findByCodeOrName(codeOrName: string): Promise<StoredCustomer | null>;
   findByCodeForUpdate(code: string): Promise<StoredCustomer | null>;
   findByIdForUpdate(id: string): Promise<StoredCustomer | null>;
@@ -65,22 +81,22 @@ export interface CustomersRepository {
     customerId: string,
     paymentNo: string,
   ): Promise<
-    | { division: 'Agriculture Store'; row: typeof storeCustomerPayments.$inferSelect }
-    | { division: 'Aarat Trading'; row: typeof aaratCustomerPayments.$inferSelect }
+    | { division: 'Agriculture Store' | 'Aarat Trading'; table: 'store'; row: typeof storeCustomerPayments.$inferSelect }
+    | { division: 'Aarat Trading'; table: 'aarat'; row: typeof aaratCustomerPayments.$inferSelect }
     | null
   >;
   updatePaymentRecord(
     customerId: string,
     found:
-      | { division: 'Agriculture Store'; row: typeof storeCustomerPayments.$inferSelect }
-      | { division: 'Aarat Trading'; row: typeof aaratCustomerPayments.$inferSelect },
+      | { division: 'Agriculture Store' | 'Aarat Trading'; table: 'store'; row: typeof storeCustomerPayments.$inferSelect }
+      | { division: 'Aarat Trading'; table: 'aarat'; row: typeof aaratCustomerPayments.$inferSelect },
     next: { amount: string; date: string; method: string; reference: string; notes: string | null },
   ): Promise<void>;
   deletePaymentRecord(
     customerId: string,
     found:
-      | { division: 'Agriculture Store'; row: typeof storeCustomerPayments.$inferSelect }
-      | { division: 'Aarat Trading'; row: typeof aaratCustomerPayments.$inferSelect },
+      | { division: 'Agriculture Store' | 'Aarat Trading'; table: 'store'; row: typeof storeCustomerPayments.$inferSelect }
+      | { division: 'Aarat Trading'; table: 'aarat'; row: typeof aaratCustomerPayments.$inferSelect },
   ): Promise<void>;
 }
 
@@ -120,6 +136,7 @@ function mapLedgerRow(
     type:
       row.entryType === 'Opening' ||
       row.entryType === 'Sale' ||
+      row.entryType === 'Cash Given' ||
       row.entryType === 'Payment' ||
       row.entryType === 'Reversal' ||
       row.entryType === 'Adjustment'
@@ -157,27 +174,134 @@ export class DrizzleCustomersRepository implements CustomersRepository {
     return withTransaction(async (tx) => fn(new DrizzleCustomersRepository(tx)));
   }
 
-  async list(options?: { search?: string | undefined; limit?: number; offset?: number }): Promise<StoredCustomer[]> {
-    const limit = Math.min(options?.limit ?? 200, 200);
-    const offset = options?.offset ?? 0;
+  private buildFilterConditions(options?: CustomerListOptions) {
+    const conditions = [];
     const search = options?.search?.trim();
+    const division = options?.division ?? 'all';
+    const balance = options?.balance ?? 'all';
+    const status = options?.status ?? 'all';
+    const date = options?.date?.trim();
 
+    if (search) {
+      conditions.push(
+        or(
+          ilike(customers.code, `%${search}%`),
+          ilike(customers.name, `%${search}%`),
+          ilike(customers.phone, `%${search}%`),
+          ilike(customers.address, `%${search}%`),
+        ),
+      );
+    }
+
+    if (division === 'store') {
+      conditions.push(
+        or(sql`${customers.storeBalance} > 0`, sql`${customers.aaratBalance} = 0`),
+      );
+    } else if (division === 'aarat') {
+      conditions.push(sql`${customers.aaratBalance} > 0`);
+    }
+
+    const divBalExpr =
+      division === 'store'
+        ? sql`${customers.storeBalance}`
+        : division === 'aarat'
+          ? sql`${customers.aaratBalance}`
+          : sql`(${customers.storeBalance} + ${customers.aaratBalance})`;
+
+    if (balance === 'outstanding') {
+      conditions.push(sql`${divBalExpr} > 0`);
+    } else if (balance === 'advance') {
+      conditions.push(sql`${divBalExpr} < 0`);
+    } else if (balance === 'zero') {
+      conditions.push(sql`${divBalExpr} = 0`);
+    }
+
+    if (status === 'Active' || status === 'Inactive') {
+      conditions.push(eq(customers.status, status));
+    }
+
+    if (date) {
+      conditions.push(
+        sql`to_char(COALESCE(${customers.lastTxDate}, ${customers.createdAt}) AT TIME ZONE 'UTC', 'YYYY-MM-DD') = ${date}`,
+      );
+    }
+
+    return conditions;
+  }
+
+  async list(options?: CustomerListOptions): Promise<StoredCustomer[]> {
+    const conditions = this.buildFilterConditions(options);
     const base = this.db.select().from(customers);
-    const filtered = search
-      ? base.where(
-          or(
-            ilike(customers.code, `%${search}%`),
-            ilike(customers.name, `%${search}%`),
-            ilike(customers.phone, `%${search}%`),
-          ),
-        )
-      : base;
+    const filtered = conditions.length > 0 ? base.where(and(...conditions)) : base;
+    const ordered = filtered.orderBy(desc(customers.createdAt));
 
-    const rows = await filtered
-      .orderBy(desc(customers.createdAt))
-      .limit(limit)
-      .offset(offset);
+    if (options?.limit !== undefined) {
+      const rows = await ordered.limit(options.limit).offset(options.offset ?? 0);
+      return rows.map(toStoredCustomer);
+    }
+    const rows = await ordered;
     return rows.map(toStoredCustomer);
+  }
+
+  async listPaginated(options: CustomerListOptions): Promise<{
+    rows: StoredCustomer[];
+    total: number;
+    summary: CustomerListSummary;
+  }> {
+    const conditions = this.buildFilterConditions(options);
+    const whereClause = conditions.length > 0 ? and(...conditions) : undefined;
+    const division = options.division ?? 'all';
+
+    const divCondition =
+      division === 'store'
+        ? or(sql`${customers.storeBalance} > 0`, sql`${customers.aaratBalance} = 0`)
+        : division === 'aarat'
+          ? sql`${customers.aaratBalance} > 0`
+          : undefined;
+
+    const divBalExpr =
+      division === 'store'
+        ? sql`${customers.storeBalance}`
+        : division === 'aarat'
+          ? sql`${customers.aaratBalance}`
+          : sql`(${customers.storeBalance} + ${customers.aaratBalance})`;
+
+    const countQuery = this.db
+      .select({ total: sql<number>`count(*)::int` })
+      .from(customers);
+    const summaryQuery = this.db
+      .select({
+        totalCustomers: sql<number>`count(*)::int`,
+        totalReceivables: sql<string>`COALESCE(SUM(GREATEST(0, ${divBalExpr})), 0)`,
+        outstandingCount: sql<number>`COALESCE(SUM(CASE WHEN ${divBalExpr} > 0 THEN 1 ELSE 0 END), 0)::int`,
+        zeroCount: sql<number>`COALESCE(SUM(CASE WHEN ${divBalExpr} = 0 THEN 1 ELSE 0 END), 0)::int`,
+        totalAdvanceCredits: sql<string>`COALESCE(SUM(GREATEST(0, -(${divBalExpr}))), 0)`,
+      })
+      .from(customers);
+
+    const rowsQuery = (whereClause ? this.db.select().from(customers).where(whereClause) : this.db.select().from(customers))
+      .orderBy(desc(customers.createdAt));
+
+    const [countRows, summaryRows, rawRows] = await Promise.all([
+      whereClause ? countQuery.where(whereClause) : countQuery,
+      divCondition ? summaryQuery.where(divCondition) : summaryQuery,
+      options.limit !== undefined
+        ? rowsQuery.limit(options.limit).offset(options.offset ?? 0)
+        : rowsQuery,
+    ]);
+
+    const sRow = summaryRows[0];
+    return {
+      rows: rawRows.map(toStoredCustomer),
+      total: countRows[0]?.total ?? 0,
+      summary: {
+        totalCustomers: sRow?.totalCustomers ?? 0,
+        totalReceivables: toMoneyNumber(sRow?.totalReceivables ?? '0'),
+        outstandingCount: sRow?.outstandingCount ?? 0,
+        zeroCount: sRow?.zeroCount ?? 0,
+        totalAdvanceCredits: toMoneyNumber(sRow?.totalAdvanceCredits ?? '0'),
+      },
+    };
   }
 
   async findByCodeOrName(codeOrName: string): Promise<StoredCustomer | null> {
@@ -267,7 +391,7 @@ export class DrizzleCustomersRepository implements CustomersRepository {
   async sumPostedUnpaidStoreSales(customerId: string): Promise<string> {
     const rows = await this.db
       .select({
-        unpaid: sql<string>`COALESCE(SUM(${storeSales.totalAmount} - ${storeSales.receivedAmount}), '0.00')`,
+        unpaid: sql<string>`COALESCE(SUM(CASE WHEN ${storeSales.storePortion} > 0 AND ${storeSales.totalAmount} > 0 THEN GREATEST(ROUND((${storeSales.totalAmount} - ${storeSales.receivedAmount}) * ${storeSales.storePortion} / ${storeSales.totalAmount}, 2), 0) ELSE 0 END), '0.00')`,
       })
       .from(storeSales)
       .where(and(eq(storeSales.customerId, customerId), eq(storeSales.status, 'Posted')));
@@ -277,10 +401,10 @@ export class DrizzleCustomersRepository implements CustomersRepository {
   async sumPostedUnpaidAaratSales(customerId: string): Promise<string> {
     const rows = await this.db
       .select({
-        unpaid: sql<string>`COALESCE(SUM(${aaratSales.totalAmount} - ${aaratSales.receivedAmount}), '0.00')`,
+        unpaid: sql<string>`COALESCE(SUM(CASE WHEN ${storeSales.aaratPortion} > 0 AND ${storeSales.totalAmount} > 0 THEN GREATEST(ROUND((${storeSales.totalAmount} - ${storeSales.receivedAmount}) * ${storeSales.aaratPortion} / ${storeSales.totalAmount}, 2), 0) ELSE 0 END), '0.00')`,
       })
-      .from(aaratSales)
-      .where(and(eq(aaratSales.customerId, customerId), eq(aaratSales.status, 'Posted')));
+      .from(storeSales)
+      .where(and(eq(storeSales.customerId, customerId), eq(storeSales.status, 'Posted')));
     return rows[0]?.unpaid ?? '0.00';
   }
 
@@ -299,6 +423,7 @@ export class DrizzleCustomersRepository implements CustomersRepository {
         and(
           eq(storeSales.customerId, customerId),
           eq(storeSales.status, 'Posted'),
+          sql`${storeSales.storePortion} > 0`,
           sql`${storeSales.receivedAmount} < ${storeSales.totalAmount}`,
         ),
       )
@@ -311,20 +436,21 @@ export class DrizzleCustomersRepository implements CustomersRepository {
   ): Promise<Array<{ id: string; saleNo: string; totalAmount: string; receivedAmount: string }>> {
     return this.db
       .select({
-        id: aaratSales.id,
-        saleNo: aaratSales.saleNo,
-        totalAmount: aaratSales.totalAmount,
-        receivedAmount: aaratSales.receivedAmount,
+        id: storeSales.id,
+        saleNo: storeSales.saleNo,
+        totalAmount: storeSales.totalAmount,
+        receivedAmount: storeSales.receivedAmount,
       })
-      .from(aaratSales)
+      .from(storeSales)
       .where(
         and(
-          eq(aaratSales.customerId, customerId),
-          eq(aaratSales.status, 'Posted'),
-          sql`${aaratSales.receivedAmount} < ${aaratSales.totalAmount}`,
+          eq(storeSales.customerId, customerId),
+          eq(storeSales.status, 'Posted'),
+          sql`${storeSales.aaratPortion} > 0`,
+          sql`${storeSales.receivedAmount} < ${storeSales.totalAmount}`,
         ),
       )
-      .orderBy(asc(aaratSales.saleDate), asc(aaratSales.createdAt))
+      .orderBy(asc(storeSales.saleDate), asc(storeSales.createdAt))
       .for('update');
   }
 
@@ -744,8 +870,8 @@ export class DrizzleCustomersRepository implements CustomersRepository {
     customerId: string,
     paymentNo: string,
   ): Promise<
-    | { division: 'Agriculture Store'; row: typeof storeCustomerPayments.$inferSelect }
-    | { division: 'Aarat Trading'; row: typeof aaratCustomerPayments.$inferSelect }
+    | { division: 'Agriculture Store' | 'Aarat Trading'; table: 'store'; row: typeof storeCustomerPayments.$inferSelect }
+    | { division: 'Aarat Trading'; table: 'aarat'; row: typeof aaratCustomerPayments.$inferSelect }
     | null
   > {
     const normalized = paymentNo.trim().toUpperCase();
@@ -761,7 +887,19 @@ export class DrizzleCustomersRepository implements CustomersRepository {
       .for('update')
       .limit(1);
     if (storeRows[0]) {
-      return { division: 'Agriculture Store', row: storeRows[0] };
+      const row = storeRows[0];
+      let division: 'Agriculture Store' | 'Aarat Trading' = 'Agriculture Store';
+      if (row.saleId) {
+        const [saleRow] = await this.db
+          .select({ saleDivision: storeSales.saleDivision })
+          .from(storeSales)
+          .where(eq(storeSales.id, row.saleId))
+          .limit(1);
+        if (saleRow?.saleDivision === 'aarat') {
+          division = 'Aarat Trading';
+        }
+      }
+      return { division, table: 'store', row };
     }
 
     const aaratRows = await this.db
@@ -776,7 +914,7 @@ export class DrizzleCustomersRepository implements CustomersRepository {
       .for('update')
       .limit(1);
     if (aaratRows[0]) {
-      return { division: 'Aarat Trading', row: aaratRows[0] };
+      return { division: 'Aarat Trading', table: 'aarat', row: aaratRows[0] };
     }
     return null;
   }
@@ -784,12 +922,12 @@ export class DrizzleCustomersRepository implements CustomersRepository {
   async updatePaymentRecord(
     customerId: string,
     found:
-      | { division: 'Agriculture Store'; row: typeof storeCustomerPayments.$inferSelect }
-      | { division: 'Aarat Trading'; row: typeof aaratCustomerPayments.$inferSelect },
+      | { division: 'Agriculture Store' | 'Aarat Trading'; table: 'store'; row: typeof storeCustomerPayments.$inferSelect }
+      | { division: 'Aarat Trading'; table: 'aarat'; row: typeof aaratCustomerPayments.$inferSelect },
     next: { amount: string; date: string; method: string; reference: string; notes: string | null },
   ): Promise<void> {
     const nextRef = next.reference || found.row.paymentNo;
-    if (found.division === 'Agriculture Store') {
+    if (found.table === 'store') {
       await this.db
         .update(storeCustomerPayments)
         .set({
@@ -800,7 +938,20 @@ export class DrizzleCustomersRepository implements CustomersRepository {
           notes: next.notes,
         })
         .where(eq(storeCustomerPayments.id, found.row.id));
+    } else {
+      await this.db
+        .update(aaratCustomerPayments)
+        .set({
+          amount: next.amount,
+          paymentDate: next.date,
+          method: next.method,
+          reference: nextRef,
+          notes: next.notes,
+        })
+        .where(eq(aaratCustomerPayments.id, found.row.id));
+    }
 
+    if (found.division === 'Agriculture Store') {
       const entries = await this.db
         .select()
         .from(storeCustomerKhataEntries)
@@ -836,17 +987,6 @@ export class DrizzleCustomersRepository implements CustomersRepository {
       }
       await this.resequenceStoreKhataBalances(customerId);
     } else {
-      await this.db
-        .update(aaratCustomerPayments)
-        .set({
-          amount: next.amount,
-          paymentDate: next.date,
-          method: next.method,
-          reference: nextRef,
-          notes: next.notes,
-        })
-        .where(eq(aaratCustomerPayments.id, found.row.id));
-
       const entries = await this.db
         .select()
         .from(aaratCustomerKhataEntries)
@@ -887,9 +1027,19 @@ export class DrizzleCustomersRepository implements CustomersRepository {
   async deletePaymentRecord(
     customerId: string,
     found:
-      | { division: 'Agriculture Store'; row: typeof storeCustomerPayments.$inferSelect }
-      | { division: 'Aarat Trading'; row: typeof aaratCustomerPayments.$inferSelect },
+      | { division: 'Agriculture Store' | 'Aarat Trading'; table: 'store'; row: typeof storeCustomerPayments.$inferSelect }
+      | { division: 'Aarat Trading'; table: 'aarat'; row: typeof aaratCustomerPayments.$inferSelect },
   ): Promise<void> {
+    if (found.table === 'store') {
+      await this.db
+        .delete(storeCustomerPayments)
+        .where(eq(storeCustomerPayments.id, found.row.id));
+    } else {
+      await this.db
+        .delete(aaratCustomerPayments)
+        .where(eq(aaratCustomerPayments.id, found.row.id));
+    }
+
     if (found.division === 'Agriculture Store') {
       const entries = await this.db
         .select()
@@ -908,9 +1058,6 @@ export class DrizzleCustomersRepository implements CustomersRepository {
             e.credit === found.row.amount,
         ) ?? null;
 
-      await this.db
-        .delete(storeCustomerPayments)
-        .where(eq(storeCustomerPayments.id, found.row.id));
       if (khataEntry) {
         await this.db
           .delete(storeCustomerKhataEntries)
@@ -935,9 +1082,6 @@ export class DrizzleCustomersRepository implements CustomersRepository {
             e.credit === found.row.amount,
         ) ?? null;
 
-      await this.db
-        .delete(aaratCustomerPayments)
-        .where(eq(aaratCustomerPayments.id, found.row.id));
       if (khataEntry) {
         await this.db
           .delete(aaratCustomerKhataEntries)

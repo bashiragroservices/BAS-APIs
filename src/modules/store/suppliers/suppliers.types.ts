@@ -15,6 +15,22 @@ export interface SupplierDto {
   notes: string | null;
 }
 
+export interface SupplierListSummary {
+  total: number;
+  totalPayables: number;
+  totalAdvances: number;
+  withBalance: number;
+  settled: number;
+}
+
+export interface SupplierLedgerSummary {
+  totalPurchases: number;
+  totalPayments: number;
+  sumDebit: number;
+  sumCredit: number;
+  closingBalance: number;
+}
+
 export interface StoredSupplier {
   id: string;
   code: string;
@@ -40,7 +56,17 @@ export interface KhataLedgerEntryDto {
   date: string;
   isoDate: string;
   reference: string;
-  type: 'Opening' | 'Purchase' | 'Sale' | 'Payment' | 'Reversal' | 'Adjustment';
+  type:
+    | 'Opening'
+    | 'Purchase'
+    | 'Sale'
+    | 'Cash Given'
+    | 'Payment'
+    | 'Reversal'
+    | 'Adjustment'
+    | 'Cash Advance'
+    | 'Items Advance'
+    | 'Cash Recovery';
   description: string;
   deductions?: number;
   debit: number;

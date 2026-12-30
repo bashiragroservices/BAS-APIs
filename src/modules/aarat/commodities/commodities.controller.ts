@@ -1,10 +1,12 @@
 import type { Request, Response } from 'express';
 import { getAuthContext } from '../../../core/auth/auth.middleware.js';
 import { getValidatedParams, getValidatedQuery } from '../../../core/middleware/validate.js';
-import { computeOffset, paginationQuerySchema } from '../../../shared/pagination/pagination.js';
+import { resolvePaginationParams } from '../../../shared/pagination/pagination.js';
 import {
   commodityCodeParamSchema,
   commodityMovementParamSchema,
+  listCommoditiesQuerySchema,
+  listCommodityMovementsQuerySchema,
   type AdjustCommodityInput,
   type SaveCommodityInput,
   type UpdateCommodityAdjustmentInput,
@@ -19,11 +21,24 @@ export class CommoditiesController {
   }
 
   list = async (_req: Request, res: Response): Promise<void> => {
-    const query = getValidatedQuery(res, paginationQuerySchema);
+    const query = getValidatedQuery(res, listCommoditiesQuerySchema);
+    const p = resolvePaginationParams(query);
+    if (p.paginated) {
+      const result = await this.service.listPaginated({
+        page: p.page,
+        limit: p.limit ?? 10,
+        search: query.search,
+        category: query.category,
+        status: query.status,
+        sortBy: query.sortBy,
+      });
+      res.status(200).json(result);
+      return;
+    }
     const items = await this.service.list({
       search: query.search,
-      limit: query.limit,
-      offset: computeOffset(query.page, query.limit),
+      limit: p.numericLimit,
+      offset: p.offset,
     });
     res.status(200).json(items);
   };
@@ -35,21 +50,46 @@ export class CommoditiesController {
   };
 
   listAllMovements = async (_req: Request, res: Response): Promise<void> => {
-    const query = getValidatedQuery(res, paginationQuerySchema);
+    const query = getValidatedQuery(res, listCommodityMovementsQuerySchema);
+    const p = resolvePaginationParams(query);
+    if (p.paginated) {
+      const result = await this.service.listMovementsPaginated({
+        page: p.page,
+        limit: p.limit ?? 10,
+        search: query.search,
+        type: query.type,
+        date: query.date,
+      });
+      res.status(200).json(result);
+      return;
+    }
     const items = await this.service.listMovements({
-      limit: query.limit,
-      offset: computeOffset(query.page, query.limit),
+      limit: p.numericLimit,
+      offset: p.offset,
     });
     res.status(200).json(items);
   };
 
   listCommodityMovements = async (_req: Request, res: Response): Promise<void> => {
     const params = getValidatedParams(res, commodityCodeParamSchema);
-    const query = getValidatedQuery(res, paginationQuerySchema);
+    const query = getValidatedQuery(res, listCommodityMovementsQuerySchema);
+    const p = resolvePaginationParams(query);
+    if (p.paginated) {
+      const result = await this.service.listMovementsPaginated({
+        commodityCode: params.code,
+        page: p.page,
+        limit: p.limit ?? 10,
+        search: query.search,
+        type: query.type,
+        date: query.date,
+      });
+      res.status(200).json(result);
+      return;
+    }
     const items = await this.service.listMovements({
       commodityCode: params.code,
-      limit: query.limit,
-      offset: computeOffset(query.page, query.limit),
+      limit: p.numericLimit,
+      offset: p.offset,
     });
     res.status(200).json(items);
   };

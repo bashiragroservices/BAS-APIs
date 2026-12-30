@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { paginationQuerySchema } from '../../../shared/pagination/pagination.js';
 import {
   entityStatusSchema,
   isoDateSchema,
@@ -65,11 +66,23 @@ export const receiveCustomerPaymentSchema = z.object({
   notes: z.string().trim().max(1000).optional().nullable(),
 });
 
-export const customerLedgerQuerySchema = z.object({
+export const customerLedgerQuerySchema = paginationQuerySchema.extend({
   division: z.enum(['store', 'aarat', 'all']).optional().default('all'),
+  from: z.string().trim().max(20).optional(),
+  to: z.string().trim().max(20).optional(),
+  type: z.string().trim().max(40).optional().default('all'),
+});
+
+export const listCustomersQuerySchema = paginationQuerySchema.extend({
+  division: z.enum(['all', 'store', 'aarat']).optional().default('all'),
+  balance: z.enum(['all', 'outstanding', 'advance', 'zero']).optional().default('all'),
+  status: z.enum(['all', 'Active', 'Inactive']).optional().default('all'),
+  date: z.string().trim().max(20).optional(),
 });
 
 export type CreateCustomerInput = z.infer<typeof createCustomerSchema>;
 export type UpdateCustomerInput = z.infer<typeof updateCustomerSchema>;
 export type ReceiveCustomerPaymentInput = z.infer<typeof receiveCustomerPaymentSchema>;
 export type UpdateCustomerPaymentInput = z.infer<typeof updateCustomerPaymentSchema>;
+export type ListCustomersQuery = z.infer<typeof listCustomersQuerySchema>;
+export type CustomerLedgerQuery = z.infer<typeof customerLedgerQuerySchema>;

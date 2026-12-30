@@ -2,11 +2,11 @@ import { Router } from 'express';
 import { requireAuth } from '../../../core/auth/auth.middleware.js';
 import { optionalIdempotency } from '../../../core/middleware/idempotency.js';
 import { validateBody, validateParams, validateQuery } from '../../../core/middleware/validate.js';
-import { paginationQuerySchema } from '../../../shared/pagination/pagination.js';
 import { AaratPurchasesController } from './aaratPurchases.controller.js';
 import {
   aaratPurchaseIdParamSchema,
   aaratPurchasePaymentSchema,
+  listAaratPurchasesQuerySchema,
   reverseAaratPurchaseSchema,
   saveAaratPurchaseSchema,
 } from './aaratPurchases.schema.js';
@@ -23,7 +23,7 @@ export function createAaratPurchasesRouter(
 
   router.use(requireAuth);
 
-  router.get('/', validateQuery(paginationQuerySchema), controller.list);
+  router.get('/', validateQuery(listAaratPurchasesQuerySchema), controller.list);
   router.post(
     '/',
     optionalIdempotency,

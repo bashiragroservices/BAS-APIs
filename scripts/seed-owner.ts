@@ -21,8 +21,8 @@ async function main(): Promise<void> {
     );
   }
 
-  if (password.length < 12) {
-    throw new Error('SEED_OWNER_PASSWORD must be at least 12 characters long.');
+  if (password.length < 8) {
+    throw new Error('SEED_OWNER_PASSWORD must be at least 8 characters long.');
   }
 
   const db = getDb();

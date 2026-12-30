@@ -3,12 +3,16 @@ import { getDb } from '../../core/database/db.js';
 import {
   aaratCommodities,
   aaratCustomerPayments,
+  aaratFarmerAdvances,
   aaratFarmerPayments,
   aaratFarmers,
   aaratPurchases,
-  aaratSales,
+  branches,
+  branchPayments,
   customers,
   notifications,
+  payrollEmployees,
+  payrollEntries,
   storeCustomerPayments,
   storeProducts,
   storePurchases,
@@ -53,8 +57,13 @@ export class DrizzleDashboardRepository {
       aaratPurchasesSum,
       storeCustPaySum,
       aaratCustPaySum,
+      farmerRecoverySum,
+      branchPaySum,
       storeSupPaySum,
       aaratFrmPaySum,
+      farmerCashAdvanceSum,
+      saleCashOutSum,
+      payrollCashOutSum,
       customerBalances,
       supplierBalances,
       farmerBalances,
@@ -62,7 +71,7 @@ export class DrizzleDashboardRepository {
       commodityStats,
     ] = await Promise.all([
       db
-        .select({ total: sql<string>`COALESCE(SUM(${storeSales.totalAmount}), '0.00')` })
+        .select({ total: sql<string>`COALESCE(SUM(${storeSales.storePortion}), '0.00')` })
         .from(storeSales)
         .where(
           and(
@@ -82,13 +91,13 @@ export class DrizzleDashboardRepository {
           ),
         ),
       db
-        .select({ total: sql<string>`COALESCE(SUM(${aaratSales.totalAmount}), '0.00')` })
-        .from(aaratSales)
+        .select({ total: sql<string>`COALESCE(SUM(${storeSales.aaratPortion}), '0.00')` })
+        .from(storeSales)
         .where(
           and(
-            eq(aaratSales.status, 'Posted'),
-            gte(aaratSales.saleDate, fromDate),
-            lte(aaratSales.saleDate, toDate),
+            eq(storeSales.status, 'Posted'),
+            gte(storeSales.saleDate, fromDate),
+            lte(storeSales.saleDate, toDate),
           ),
         ),
       db
@@ -115,8 +124,28 @@ export class DrizzleDashboardRepository {
         .from(aaratCustomerPayments)
         .where(
           and(
+            sql`${aaratCustomerPayments.saleId} IS NULL`,
             gte(aaratCustomerPayments.paymentDate, fromDate),
             lte(aaratCustomerPayments.paymentDate, toDate),
+          ),
+        ),
+      db
+        .select({ total: sql<string>`COALESCE(SUM(${aaratFarmerAdvances.cashAmount}), '0.00')` })
+        .from(aaratFarmerAdvances)
+        .where(
+          and(
+            eq(aaratFarmerAdvances.advanceType, 'Cash Recovery'),
+            gte(aaratFarmerAdvances.advanceDate, fromDate),
+            lte(aaratFarmerAdvances.advanceDate, toDate),
+          ),
+        ),
+      db
+        .select({ total: sql<string>`COALESCE(SUM(${branchPayments.amount}), '0.00')` })
+        .from(branchPayments)
+        .where(
+          and(
+            gte(branchPayments.paymentDate, fromDate),
+            lte(branchPayments.paymentDate, toDate),
           ),
         ),
       db
@@ -138,6 +167,36 @@ export class DrizzleDashboardRepository {
           ),
         ),
       db
+        .select({ total: sql<string>`COALESCE(SUM(${aaratFarmerAdvances.cashAmount}), '0.00')` })
+        .from(aaratFarmerAdvances)
+        .where(
+          and(
+            sql`${aaratFarmerAdvances.advanceType} IN ('Cash', 'Mixed')`,
+            gte(aaratFarmerAdvances.advanceDate, fromDate),
+            lte(aaratFarmerAdvances.advanceDate, toDate),
+          ),
+        ),
+      db
+        .select({ total: sql<string>`COALESCE(SUM(${storeSales.cashGiven}), '0.00')` })
+        .from(storeSales)
+        .where(
+          and(
+            eq(storeSales.status, 'Posted'),
+            gte(storeSales.saleDate, fromDate),
+            lte(storeSales.saleDate, toDate),
+          ),
+        ),
+      db
+        .select({ total: sql<string>`COALESCE(SUM(${payrollEntries.debit}), '0.00')` })
+        .from(payrollEntries)
+        .where(
+          and(
+            eq(payrollEntries.entryType, 'Cash Payout'),
+            gte(payrollEntries.entryDate, fromDate),
+            lte(payrollEntries.entryDate, toDate),
+          ),
+        ),
+      db
         .select({
           storeBal: sql<string>`COALESCE(SUM(GREATEST(${customers.storeBalance}, 0)), '0.00')`,
           aaratBal: sql<string>`COALESCE(SUM(GREATEST(${customers.aaratBalance}, 0)), '0.00')`,
@@ -149,7 +208,10 @@ export class DrizzleDashboardRepository {
         })
         .from(storeSuppliers),
       db
-        .select({ total: sql<string>`COALESCE(SUM(${aaratFarmers.currentPayable}), '0.00')` })
+        .select({
+          payable: sql<string>`COALESCE(SUM(GREATEST(${aaratFarmers.currentPayable}, 0)), '0.00')`,
+          advanceReceivable: sql<string>`COALESCE(SUM(GREATEST(-${aaratFarmers.currentPayable}, 0)), '0.00')`,
+        })
         .from(aaratFarmers),
       db
         .select({
@@ -171,13 +233,21 @@ export class DrizzleDashboardRepository {
       aaratSalesTotal: aaratSalesSum[0]?.total ?? '0.00',
       aaratPurchasesTotal: aaratPurchasesSum[0]?.total ?? '0.00',
       cashInTotal:
-        Number(storeCustPaySum[0]?.total ?? '0.00') + Number(aaratCustPaySum[0]?.total ?? '0.00'),
+        Number(storeCustPaySum[0]?.total ?? '0.00') +
+        Number(aaratCustPaySum[0]?.total ?? '0.00') +
+        Number(farmerRecoverySum[0]?.total ?? '0.00') +
+        Number(branchPaySum[0]?.total ?? '0.00'),
       cashOutTotal:
-        Number(storeSupPaySum[0]?.total ?? '0.00') + Number(aaratFrmPaySum[0]?.total ?? '0.00'),
+        Number(storeSupPaySum[0]?.total ?? '0.00') +
+        Number(aaratFrmPaySum[0]?.total ?? '0.00') +
+        Number(farmerCashAdvanceSum[0]?.total ?? '0.00') +
+        Number(saleCashOutSum[0]?.total ?? '0.00') +
+        Number(payrollCashOutSum[0]?.total ?? '0.00'),
       storeReceivables: customerBalances[0]?.storeBal ?? '0.00',
       aaratReceivables: customerBalances[0]?.aaratBal ?? '0.00',
       supplierPayables: supplierBalances[0]?.total ?? '0.00',
-      farmerPayables: farmerBalances[0]?.total ?? '0.00',
+      farmerPayables: farmerBalances[0]?.payable ?? '0.00',
+      farmerAdvancesReceivable: farmerBalances[0]?.advanceReceivable ?? '0.00',
       stockValue: stockStats[0]?.stockValue ?? '0.00',
       lowStockCount: stockStats[0]?.lowStockCount ?? 0,
       totalCommodityKg: commodityStats[0]?.totalKg ?? '0.000',
@@ -187,7 +257,7 @@ export class DrizzleDashboardRepository {
   async getRecentTransactions(limit = 12): Promise<DashboardTransactionRow[]> {
     const db = getDb();
 
-    const [sSales, sPurchases, aPurchases, aSales] = await Promise.all([
+    const [sSales, sPurchases, aPurchases] = await Promise.all([
       db
         .select()
         .from(storeSales)
@@ -206,27 +276,27 @@ export class DrizzleDashboardRepository {
         .where(eq(aaratPurchases.status, 'Posted'))
         .orderBy(desc(aaratPurchases.createdAt))
         .limit(limit),
-      db
-        .select()
-        .from(aaratSales)
-        .where(eq(aaratSales.status, 'Posted'))
-        .orderBy(desc(aaratSales.createdAt))
-        .limit(limit),
     ]);
 
     const combined: (DashboardTransactionRow & { _ts: number })[] = [];
 
     for (const s of sSales) {
+      const isAarat = s.saleDivision === 'aarat';
       combined.push({
         id: s.saleNo,
         date: formatDisplayDate(s.saleDate),
         partyName: s.customerName,
-        txType: 'Store Sale',
-        division: 'store',
-        divisionLabel: 'Agriculture Store',
+        txType:
+          s.saleDivision === 'mixed'
+            ? 'Unified Sale'
+            : isAarat
+              ? 'Aarat Crop Sale'
+              : 'Store Sale',
+        division: isAarat ? 'aarat' : 'store',
+        divisionLabel: isAarat ? 'Aarat Trading' : 'Agriculture Store',
         amount: toMoneyNumber(s.totalAmount),
         paymentStatus: resolvePaymentStatus(s.receivedAmount, s.totalAmount),
-        targetRoute: `/store/sales/${s.saleNo}`,
+        targetRoute: `/sales/${s.saleNo}`,
         _ts: s.createdAt.getTime(),
       });
     }
@@ -241,7 +311,7 @@ export class DrizzleDashboardRepository {
         divisionLabel: 'Agriculture Store',
         amount: toMoneyNumber(p.totalAmount),
         paymentStatus: resolvePaymentStatus(p.paidAmount, p.totalAmount),
-        targetRoute: `/store/purchases/${p.purchaseNo}`,
+        targetRoute: `/purchases/${p.purchaseNo}`,
         _ts: p.createdAt.getTime(),
       });
     }
@@ -251,28 +321,16 @@ export class DrizzleDashboardRepository {
         id: ap.purchaseNo,
         date: formatDisplayDate(ap.purchaseDate),
         partyName: ap.farmerName,
-        txType: 'Aarat Purchase',
+        txType: 'Crop Arrival',
         division: 'aarat',
         divisionLabel: 'Aarat Trading',
         amount: toMoneyNumber(ap.netPayable),
-        paymentStatus: resolvePaymentStatus(ap.paidAmount, ap.netPayable),
+        paymentStatus: resolvePaymentStatus(
+          String(Number(ap.paidAmount) + Number(ap.advanceAdjusted)),
+          ap.netPayable,
+        ),
         targetRoute: `/aarat/purchases/${ap.purchaseNo}`,
         _ts: ap.createdAt.getTime(),
-      });
-    }
-
-    for (const asale of aSales) {
-      combined.push({
-        id: asale.saleNo,
-        date: formatDisplayDate(asale.saleDate),
-        partyName: asale.customerName,
-        txType: 'Aarat Sale',
-        division: 'aarat',
-        divisionLabel: 'Aarat Trading',
-        amount: toMoneyNumber(asale.totalAmount),
-        paymentStatus: resolvePaymentStatus(asale.receivedAmount, asale.totalAmount),
-        targetRoute: `/aarat/sales/${asale.saleNo}`,
-        _ts: asale.createdAt.getTime(),
       });
     }
 
@@ -287,9 +345,12 @@ export class DrizzleDashboardRepository {
     const endIso = toIsoDate(end);
 
     const db = getDb();
-    const [ss, sp, ap, asRows] = await Promise.all([
+    const [ss, sp, ap] = await Promise.all([
       db
-        .select({ date: storeSales.saleDate, total: sql<string>`SUM(${storeSales.totalAmount})` })
+        .select({
+          date: storeSales.saleDate,
+          total: sql<string>`SUM(${storeSales.storePortion} + ${storeSales.aaratPortion})`,
+        })
         .from(storeSales)
         .where(and(eq(storeSales.status, 'Posted'), gte(storeSales.saleDate, startIso), lte(storeSales.saleDate, endIso)))
         .groupBy(storeSales.saleDate),
@@ -303,16 +364,11 @@ export class DrizzleDashboardRepository {
         .from(aaratPurchases)
         .where(and(eq(aaratPurchases.status, 'Posted'), gte(aaratPurchases.purchaseDate, startIso), lte(aaratPurchases.purchaseDate, endIso)))
         .groupBy(aaratPurchases.purchaseDate),
-      db
-        .select({ date: aaratSales.saleDate, total: sql<string>`SUM(${aaratSales.totalAmount})` })
-        .from(aaratSales)
-        .where(and(eq(aaratSales.status, 'Posted'), gte(aaratSales.saleDate, startIso), lte(aaratSales.saleDate, endIso)))
-        .groupBy(aaratSales.saleDate),
     ]);
 
     const salesByDay = new Map<string, number>();
     const purByDay = new Map<string, number>();
-    for (const r of [...ss, ...asRows]) {
+    for (const r of ss) {
       salesByDay.set(r.date, (salesByDay.get(r.date) ?? 0) + Number(r.total));
     }
     for (const r of [...sp, ...ap]) {
@@ -333,7 +389,16 @@ export class DrizzleDashboardRepository {
 
   async listNotifications(): Promise<NotificationItemDto[]> {
     const db = getDb();
-    const [persisted, lowProducts, lowCommodities] = await Promise.all([
+    const [
+      persisted,
+      lowProducts,
+      lowCommodities,
+      dueCustomers,
+      dueFarmers,
+      dueSuppliers,
+      dueEmployees,
+      dueBranches,
+    ] = await Promise.all([
       db.select().from(notifications).orderBy(desc(notifications.createdAt)).limit(25),
       db
         .select()
@@ -344,7 +409,7 @@ export class DrizzleDashboardRepository {
             sql`${storeProducts.availableQty} <= ${storeProducts.minStock}`,
           ),
         )
-        .limit(10),
+        .limit(8),
       db
         .select()
         .from(aaratCommodities)
@@ -354,10 +419,130 @@ export class DrizzleDashboardRepository {
             sql`${aaratCommodities.availMann} <= ${aaratCommodities.minAlertMann}`,
           ),
         )
-        .limit(10),
+        .limit(8),
+      db
+        .select()
+        .from(customers)
+        .where(
+          and(
+            eq(customers.status, 'Active'),
+            sql`(${customers.storeBalance} + ${customers.aaratBalance}) > 0`,
+          ),
+        )
+        .orderBy(desc(sql`${customers.storeBalance} + ${customers.aaratBalance}`))
+        .limit(6),
+      db
+        .select()
+        .from(aaratFarmers)
+        .where(and(eq(aaratFarmers.status, 'Active'), sql`${aaratFarmers.currentPayable} <> 0`))
+        .orderBy(desc(sql`ABS(${aaratFarmers.currentPayable})`))
+        .limit(6),
+      db
+        .select()
+        .from(storeSuppliers)
+        .where(
+          and(eq(storeSuppliers.status, 'Active'), sql`${storeSuppliers.currentBalance} > 0`),
+        )
+        .orderBy(desc(storeSuppliers.currentBalance))
+        .limit(6),
+      db
+        .select()
+        .from(payrollEmployees)
+        .where(
+          and(
+            eq(payrollEmployees.status, 'Active'),
+            sql`${payrollEmployees.currentBalance} <> 0`,
+          ),
+        )
+        .orderBy(desc(sql`ABS(${payrollEmployees.currentBalance})`))
+        .limit(6),
+      db
+        .select()
+        .from(branches)
+        .where(and(eq(branches.status, 'Active'), sql`${branches.currentBalance} > 0`))
+        .orderBy(desc(branches.currentBalance))
+        .limit(6),
     ]);
 
     const items: NotificationItemDto[] = [];
+    const fmtPkr = (val: string | number) =>
+      `PKR ${Math.round(Math.abs(Number(val))).toLocaleString('en-US')}`;
+
+    for (const c of dueCustomers) {
+      const due = Number(c.storeBalance) + Number(c.aaratBalance);
+      items.push({
+        id: `due-cust-${c.code}`,
+        title: `Customer Due: ${c.name}`,
+        description: `Receivable ${fmtPkr(due)}${c.address ? ` · ${c.address}` : ''}`,
+        timeAgo: 'Payment Due',
+        tone: 'secondary',
+        icon: 'south_west',
+        read: false,
+        targetRoute: `/customers-khata/${c.code}`,
+      });
+    }
+
+    for (const f of dueFarmers) {
+      const bal = Number(f.currentPayable);
+      items.push({
+        id: `due-frm-${f.code}`,
+        title:
+          bal > 0 ? `Farmer Payout Due: ${f.name}` : `Farmer Advance Due: ${f.name}`,
+        description:
+          bal > 0
+            ? `Payable ${fmtPkr(bal)} for crop arrival${f.village ? ` · ${f.village}` : ''}`
+            : `Recoverable advance ${fmtPkr(bal)}${f.village ? ` · ${f.village}` : ''}`,
+        timeAgo: bal > 0 ? 'Payout Due' : 'Advance Due',
+        tone: bal > 0 ? 'tertiary' : 'error',
+        icon: 'agriculture',
+        read: false,
+        targetRoute: `/aarat/farmers/${f.code}`,
+      });
+    }
+
+    for (const s of dueSuppliers) {
+      items.push({
+        id: `due-sup-${s.code}`,
+        title: `Supplier Payment Due: ${s.name}`,
+        description: `Payable ${fmtPkr(s.currentBalance)}${s.address ? ` · ${s.address}` : ''}`,
+        timeAgo: 'Payment Due',
+        tone: 'tertiary',
+        icon: 'north_east',
+        read: false,
+        targetRoute: `/suppliers-khata/${s.code}`,
+      });
+    }
+
+    for (const e of dueEmployees) {
+      const bal = Number(e.currentBalance);
+      items.push({
+        id: `due-emp-${e.code}`,
+        title:
+          bal > 0 ? `Employee Salary Due: ${e.name}` : `Employee Overdrawn: ${e.name}`,
+        description:
+          bal > 0
+            ? `Salary payable ${fmtPkr(bal)}${e.address ? ` · ${e.address}` : ''}`
+            : `Excess advance ${fmtPkr(bal)}${e.address ? ` · ${e.address}` : ''}`,
+        timeAgo: bal > 0 ? 'Salary Due' : 'Overdrawn',
+        tone: bal > 0 ? 'secondary' : 'error',
+        icon: 'badge',
+        read: false,
+        targetRoute: `/payroll/${e.code}`,
+      });
+    }
+
+    for (const b of dueBranches) {
+      items.push({
+        id: `due-brn-${b.code}`,
+        title: `Branch Payment Due: ${b.name}`,
+        description: `Stock remittance due ${fmtPkr(b.currentBalance)}${b.address ? ` · ${b.address}` : ''}`,
+        timeAgo: 'Payment Due',
+        tone: 'error',
+        icon: 'store',
+        read: false,
+        targetRoute: `/branches/${b.code}`,
+      });
+    }
 
     for (const p of lowProducts) {
       items.push({
@@ -368,6 +553,7 @@ export class DrizzleDashboardRepository {
         tone: Number(p.availableQty) <= 0 ? 'error' : 'secondary',
         icon: 'inventory_2',
         read: false,
+        targetRoute: `/stock/${p.code}`,
       });
     }
 
@@ -380,6 +566,7 @@ export class DrizzleDashboardRepository {
         tone: Number(c.availMann) <= 0 ? 'error' : 'tertiary',
         icon: 'warehouse',
         read: false,
+        targetRoute: `/aarat/commodities/${c.code}`,
       });
     }
 
