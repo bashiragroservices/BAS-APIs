@@ -27,6 +27,8 @@ export interface ProductDto {
   packing: string;
   unit: string;
   availableQty: number;
+  openingQty?: number;
+  openingDate?: string;
   minStock: number;
   purchasePrice: number;
   salePrice: number;

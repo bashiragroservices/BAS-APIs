@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { entityStatusSchema } from '../../../shared/types/common.js';
+import { entityStatusSchema, isoDateSchema } from '../../../shared/types/common.js';
 import { paginationQuerySchema } from '../../../shared/pagination/pagination.js';
 
 export const commodityCategorySchema = z.enum([
@@ -20,12 +20,21 @@ export const saveCommoditySchema = z.object({
   variety: z.string().trim().min(1, 'Variety is required.').max(140),
   category: commodityCategorySchema,
   kgPerMann: z.coerce.number().positive('kgPerMann must be greater than zero.').max(1000).default(40),
-  availMann: z.coerce.number().min(0).max(0, 'Direct commodity stock addition is disabled. New commodities always start at 0 Mann.').default(0),
+  availMann: z.coerce.number().min(0).max(999_999_999).default(0),
+  openingMann: z.coerce.number().min(0).max(999_999_999).optional(),
+  openingDate: isoDateSchema.optional(),
   minAlertMann: z.coerce.number().min(0).max(999_999_999).default(0),
   avgRatePerMann: z.coerce.number().min(0).max(999_999_999).default(0),
   refSaleRatePerMann: z.coerce.number().min(0).max(999_999_999).default(0),
   description: z.string().trim().max(1000).optional().nullable(),
   status: entityStatusSchema.default('Active'),
+});
+
+export const addCommodityOpeningStockSchema = z.object({
+  qtyMann: z.coerce.number().positive('Opening quantity (Mann) must be greater than zero.').max(999_999_999),
+  ratePerMann: z.coerce.number().min(0, 'Rate cannot be negative.').max(999_999_999).optional(),
+  date: isoDateSchema,
+  notes: z.string().trim().max(240).optional().default(''),
 });
 
 export const adjustCommoditySchema = z.object({
@@ -56,5 +65,6 @@ export const listCommodityMovementsQuerySchema = paginationQuerySchema.extend({
 });
 
 export type SaveCommodityInput = z.infer<typeof saveCommoditySchema>;
+export type AddCommodityOpeningStockInput = z.infer<typeof addCommodityOpeningStockSchema>;
 export type AdjustCommodityInput = z.infer<typeof adjustCommoditySchema>;
 export type UpdateCommodityAdjustmentInput = z.infer<typeof updateCommodityAdjustmentSchema>;

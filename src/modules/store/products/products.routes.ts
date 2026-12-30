@@ -4,6 +4,7 @@ import { optionalIdempotency } from '../../../core/middleware/idempotency.js';
 import { validateBody, validateParams, validateQuery } from '../../../core/middleware/validate.js';
 import { ProductsController } from './products.controller.js';
 import {
+  addOpeningStockSchema,
   adjustStockSchema,
   createProductSchema,
   listProductMovementsQuerySchema,
@@ -37,6 +38,13 @@ export function createStoreStockRouter(
     validateParams(productCodeParamSchema),
     validateQuery(listProductMovementsQuerySchema),
     controller.listProductMovements,
+  );
+  router.post(
+    '/products/:code/opening-stock',
+    optionalIdempotency,
+    validateParams(productCodeParamSchema),
+    validateBody(addOpeningStockSchema),
+    controller.addOpeningStock,
   );
   router.post(
     '/products/:code/adjust',

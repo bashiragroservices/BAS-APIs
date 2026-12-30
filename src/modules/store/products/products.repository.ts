@@ -42,6 +42,19 @@ export interface ProductsRepository {
     productId: string,
     movementNo: string,
   ): Promise<typeof storeStockMovements.$inferSelect | null>;
+  findOpeningMovementsByProduct(
+    productId: string,
+  ): Promise<Array<typeof storeStockMovements.$inferSelect>>;
+  getOpeningSummaryByProductIds(
+    productIds: readonly string[],
+  ): Promise<Map<string, { openingQty: number; openingDate?: string }>>;
+  updateMovementById(
+    movementId: string,
+    productId: string,
+    fields: { qtyIn?: string; qtyOut?: string; movementDate?: string; partyOrDescription?: string },
+  ): Promise<void>;
+  deleteOpeningMovementsByProduct(productId: string): Promise<void>;
+  resequenceMovements(productId: string): Promise<void>;
   updateAdjustmentMovement(
     movementId: string,
     productId: string,
@@ -429,6 +442,82 @@ export class DrizzleProductsRepository implements ProductsRepository {
       .update(storeStockMovements)
       .set({ qtyOut, partyOrDescription })
       .where(eq(storeStockMovements.id, movementId));
+    await this.resequenceMovements(productId);
+  }
+
+  async findOpeningMovementsByProduct(
+    productId: string,
+  ): Promise<Array<typeof storeStockMovements.$inferSelect>> {
+    return this.db
+      .select()
+      .from(storeStockMovements)
+      .where(
+        and(
+          eq(storeStockMovements.productId, productId),
+          eq(storeStockMovements.type, 'Opening'),
+        ),
+      )
+      .orderBy(asc(storeStockMovements.createdAt), asc(storeStockMovements.id))
+      .for('update');
+  }
+
+  async getOpeningSummaryByProductIds(
+    productIds: readonly string[],
+  ): Promise<Map<string, { openingQty: number; openingDate?: string }>> {
+    const map = new Map<string, { openingQty: number; openingDate?: string }>();
+    if (productIds.length === 0) return map;
+    const rows = await this.db
+      .select({
+        productId: storeStockMovements.productId,
+        qtyIn: storeStockMovements.qtyIn,
+        qtyOut: storeStockMovements.qtyOut,
+        movementDate: storeStockMovements.movementDate,
+      })
+      .from(storeStockMovements)
+      .where(
+        and(
+          inArray(storeStockMovements.productId, [...productIds]),
+          eq(storeStockMovements.type, 'Opening'),
+        ),
+      )
+      .orderBy(asc(storeStockMovements.createdAt), asc(storeStockMovements.id));
+
+    for (const r of rows) {
+      const prev = map.get(r.productId);
+      const net = toQtyNumber(r.qtyIn) - toQtyNumber(r.qtyOut);
+      if (prev) {
+        prev.openingQty = Number((prev.openingQty + net).toFixed(3));
+      } else {
+        map.set(r.productId, {
+          openingQty: Number(net.toFixed(3)),
+          openingDate: r.movementDate,
+        });
+      }
+    }
+    return map;
+  }
+
+  async updateMovementById(
+    movementId: string,
+    productId: string,
+    fields: { qtyIn?: string; qtyOut?: string; movementDate?: string; partyOrDescription?: string },
+  ): Promise<void> {
+    await this.db
+      .update(storeStockMovements)
+      .set(fields)
+      .where(eq(storeStockMovements.id, movementId));
+    await this.resequenceMovements(productId);
+  }
+
+  async deleteOpeningMovementsByProduct(productId: string): Promise<void> {
+    await this.db
+      .delete(storeStockMovements)
+      .where(
+        and(
+          eq(storeStockMovements.productId, productId),
+          eq(storeStockMovements.type, 'Opening'),
+        ),
+      );
     await this.resequenceMovements(productId);
   }
 

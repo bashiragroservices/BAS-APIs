@@ -1,5 +1,6 @@
 import { ConflictError, NotFoundError, ValidationError } from '../../../core/errors/AppError.js';
 import {
+  calculateWeightedAverageCost,
   compareDecimal,
   parseDecimal,
   toDbMann,
@@ -21,6 +22,7 @@ import {
   DrizzleCommoditiesRepository,
 } from './commodities.repository.js';
 import type {
+  AddCommodityOpeningStockInput,
   AdjustCommodityInput,
   SaveCommodityInput,
   UpdateCommodityAdjustmentInput,
@@ -33,7 +35,10 @@ import type {
   StoredCommodity,
 } from './commodities.types.js';
 
-export function toCommodityDto(row: StoredCommodity): CommodityDto {
+export function toCommodityDto(
+  row: StoredCommodity,
+  opening?: { openingMann: number; openingDate?: string },
+): CommodityDto {
   return {
     code: row.code,
     name: row.name,
@@ -41,6 +46,8 @@ export function toCommodityDto(row: StoredCommodity): CommodityDto {
     category: row.category,
     kgPerMann: toQtyNumber(row.kgPerMann),
     availMann: toMannNumber(row.availMann),
+    openingMann: opening?.openingMann ?? 0,
+    ...(opening?.openingDate ? { openingDate: opening.openingDate } : {}),
     minAlertMann: toMannNumber(row.minAlertMann),
     avgRatePerMann: toMoneyNumber(row.avgRatePerMann),
     refSaleRatePerMann: toMoneyNumber(row.refSaleRatePerMann),
@@ -62,7 +69,8 @@ export class CommoditiesService {
     offset?: number | undefined;
   }): Promise<CommodityDto[]> {
     const rows = await this.repo.list(options);
-    return rows.map(toCommodityDto);
+    const openingMap = await this.repo.getOpeningSummaryByCommodityIds(rows.map((r) => r.id));
+    return rows.map((r) => toCommodityDto(r, openingMap.get(r.id)));
   }
 
   async listPaginated(options: {
@@ -74,7 +82,8 @@ export class CommoditiesService {
     sortBy?: 'default' | 'name-asc' | 'stock-asc' | 'value-desc' | undefined;
   }): Promise<PaginatedResult<CommodityDto, CommodityListSummary>> {
     const allRows = await this.repo.list();
-    const commodities = allRows.map(toCommodityDto);
+    const openingMap = await this.repo.getOpeningSummaryByCommodityIds(allRows.map((r) => r.id));
+    const commodities = allRows.map((r) => toCommodityDto(r, openingMap.get(r.id)));
 
     const getStatus = (c: CommodityDto) => {
       if (c.availMann <= 0) return 'Out of Stock';
@@ -122,7 +131,8 @@ export class CommoditiesService {
     if (!found) {
       throw new NotFoundError('Commodity not found.');
     }
-    return toCommodityDto(found);
+    const openingMap = await this.repo.getOpeningSummaryByCommodityIds([found.id]);
+    return toCommodityDto(found, openingMap.get(found.id));
   }
 
   async listMovements(options?: {
@@ -197,12 +207,13 @@ export class CommoditiesService {
     userId: string,
     options?: { allowInitialStock?: boolean },
   ): Promise<CommodityDto> {
+    const allowInitial = options?.allowInitialStock ?? true;
     return this.repo.withTransaction(async (tx, txRepo) => {
       const normalizedCode = input.code?.trim().toUpperCase();
       const existing = normalizedCode ? await txRepo.findByCodeForUpdate(normalizedCode) : null;
 
       if (existing) {
-        const updated = await txRepo.updateMetadata(existing.id, {
+        let updated = await txRepo.updateMetadata(existing.id, {
           name: input.name,
           variety: input.variety,
           category: input.category,
@@ -213,7 +224,82 @@ export class CommoditiesService {
           description: input.description ?? null,
           status: input.status,
         });
-        return toCommodityDto(updated);
+
+        const existingOpenMovs = await txRepo.findOpeningMovementsByCommodity(existing.id);
+        let oldOpeningDec = parseDecimal(0);
+        for (const m of existingOpenMovs) {
+          oldOpeningDec = oldOpeningDec.plus(parseDecimal(m.qtyChangeMann));
+        }
+        let effectiveOpeningMann = toMannNumber(oldOpeningDec);
+        let effectiveOpeningDate = existingOpenMovs[0]?.movementDate;
+
+        if (input.openingMann !== undefined) {
+          const nextOpeningDec = parseDecimal(input.openingMann, 'openingMann');
+          const nextOpeningStr = toDbMann(nextOpeningDec);
+          const delta = nextOpeningDec.minus(oldOpeningDec);
+          const openingDate =
+            input.openingDate ?? existingOpenMovs[0]?.movementDate ?? toIsoDate(new Date());
+
+          if (!delta.isZero()) {
+            const nextAvail = parseDecimal(existing.availMann).plus(delta);
+            if (nextAvail.lt(0)) {
+              throw new ConflictError(
+                `Cannot reduce opening stock for ${existing.code} to ${nextOpeningStr} Mann: ${existing.availMann} Mann currently available.`,
+              );
+            }
+            updated = await txRepo.updateStockAndAvgRate(
+              existing.id,
+              toDbMann(nextAvail),
+              updated.avgRatePerMann,
+            );
+          }
+
+          if (nextOpeningDec.isZero()) {
+            if (existingOpenMovs.length > 0) {
+              await txRepo.deleteOpeningMovementsByCommodity(existing.id);
+            }
+            effectiveOpeningMann = 0;
+            effectiveOpeningDate = undefined;
+          } else if (existingOpenMovs.length > 0) {
+            const primary = existingOpenMovs[0]!;
+            for (const extra of existingOpenMovs.slice(1)) {
+              await txRepo.deleteAdjustmentMovement(extra.id, existing.id);
+            }
+            if (
+              !delta.isZero() ||
+              (input.openingDate && input.openingDate !== primary.movementDate)
+            ) {
+              await txRepo.updateMovementById(primary.id, existing.id, {
+                qtyChangeMann: nextOpeningStr,
+                movementDate: openingDate,
+              });
+            }
+            effectiveOpeningMann = toMannNumber(nextOpeningStr);
+            effectiveOpeningDate = openingDate;
+          } else {
+            const movementNo = await nextDocumentSequence(tx, 'CMOV', { padLength: 4 });
+            await txRepo.createMovement({
+              movementNo,
+              commodityId: existing.id,
+              commodityCode: existing.code,
+              movementDate: openingDate,
+              referenceNo: existing.code,
+              type: 'Opening',
+              partyOrDescription: 'Opening commodity stock balance',
+              qtyChangeMann: nextOpeningStr,
+              balanceAfterMann: updated.availMann,
+              createdByUserId: userId,
+            });
+            await txRepo.resequenceMovements(existing.id);
+            effectiveOpeningMann = toMannNumber(nextOpeningStr);
+            effectiveOpeningDate = openingDate;
+          }
+        }
+
+        return toCommodityDto(updated, {
+          openingMann: effectiveOpeningMann,
+          ...(effectiveOpeningDate ? { openingDate: effectiveOpeningDate } : {}),
+        });
       }
 
       const code =
@@ -221,9 +307,9 @@ export class CommoditiesService {
           ? normalizedCode
           : await nextDocumentSequence(tx, 'CMD', { padLength: 3, startValue: 101 });
 
-      const availMannStr = options?.allowInitialStock
-        ? toDbMann(input.availMann, 'availMann')
-        : '0.0000';
+      const rawOpening = input.openingMann ?? input.availMann ?? 0;
+      const availMannStr = allowInitial ? toDbMann(rawOpening, 'openingMann') : '0.0000';
+      const openingDate = input.openingDate ?? toIsoDate(new Date());
       const created = await txRepo.create({
         code,
         name: input.name,
@@ -244,7 +330,7 @@ export class CommoditiesService {
           movementNo,
           commodityId: created.id,
           commodityCode: created.code,
-          movementDate: toIsoDate(new Date()),
+          movementDate: openingDate,
           referenceNo: created.code,
           type: 'Opening',
           partyOrDescription: 'Opening commodity stock balance',
@@ -254,7 +340,67 @@ export class CommoditiesService {
         });
       }
 
-      return toCommodityDto(created);
+      return toCommodityDto(created, {
+        openingMann: toMannNumber(availMannStr),
+        ...(compareDecimal(availMannStr, 0) > 0 ? { openingDate } : {}),
+      });
+    });
+  }
+
+  async recordOpeningStock(
+    code: string,
+    input: AddCommodityOpeningStockInput,
+    userId: string,
+  ): Promise<CommodityDto> {
+    const qtyDec = parseDecimal(input.qtyMann, 'qtyMann');
+    if (qtyDec.lte(0)) {
+      throw new ValidationError('Opening quantity (Mann) must be greater than zero.');
+    }
+
+    return this.repo.withTransaction(async (tx, txRepo) => {
+      const commodity = await txRepo.findByCodeForUpdate(code);
+      if (!commodity) {
+        throw new NotFoundError('Commodity not found.');
+      }
+
+      const nextMann = parseDecimal(commodity.availMann, 'availMann').plus(qtyDec);
+      const nextMannStr = toDbMann(nextMann);
+
+      let nextAvgRate = commodity.avgRatePerMann;
+      if (input.ratePerMann !== undefined && input.ratePerMann > 0) {
+        nextAvgRate = toDbMoney(
+          calculateWeightedAverageCost(
+            commodity.availMann,
+            commodity.avgRatePerMann,
+            qtyDec,
+            input.ratePerMann,
+          ),
+        );
+      }
+
+      const updated = await txRepo.updateStockAndAvgRate(
+        commodity.id,
+        nextMannStr,
+        nextAvgRate,
+      );
+
+      const movementNo = await nextDocumentSequence(tx, 'CMOV', { padLength: 4 });
+      await txRepo.createMovement({
+        movementNo,
+        commodityId: commodity.id,
+        commodityCode: commodity.code,
+        movementDate: input.date,
+        referenceNo: commodity.code,
+        type: 'Opening',
+        partyOrDescription: input.notes?.trim() || 'Opening commodity stock balance',
+        qtyChangeMann: toDbMann(qtyDec),
+        balanceAfterMann: nextMannStr,
+        createdByUserId: userId,
+      });
+      await txRepo.resequenceMovements(commodity.id);
+
+      const openingMap = await txRepo.getOpeningSummaryByCommodityIds([commodity.id]);
+      return toCommodityDto(updated, openingMap.get(commodity.id));
     });
   }
 
@@ -336,7 +482,7 @@ export class CommoditiesService {
     movementNo: string,
     input: UpdateCommodityAdjustmentInput,
   ): Promise<CommodityDto> {
-    const newReduceMann = parseDecimal(input.qtyMann, 'qtyMann');
+    const newQtyMann = parseDecimal(input.qtyMann, 'qtyMann');
     return this.repo.withTransaction(async (_tx, txRepo) => {
       const commodity = await txRepo.findByCodeForUpdate(code);
       if (!commodity) {
@@ -346,13 +492,13 @@ export class CommoditiesService {
       if (!mov) {
         throw new NotFoundError('Commodity movement not found.');
       }
-      if (mov.type !== 'Adjustment') {
+      if (mov.type !== 'Adjustment' && mov.type !== 'Opening') {
         throw new ConflictError(
-          `Only manual Adjustment movements can be edited here (type: ${mov.type}). Edit the source Aarat purchase or sale instead.`,
+          `Only manual Adjustment or Opening Stock movements can be edited here (type: ${mov.type}). Edit the source Aarat purchase or sale instead.`,
         );
       }
 
-      const nextChange = newReduceMann.neg();
+      const nextChange = mov.type === 'Opening' ? newQtyMann : newQtyMann.neg();
       const nextAvail = parseDecimal(commodity.availMann)
         .minus(parseDecimal(mov.qtyChangeMann))
         .plus(nextChange);
@@ -373,7 +519,8 @@ export class CommoditiesService {
         toDbMann(nextChange),
         input.reason,
       );
-      return toCommodityDto(updated);
+      const openingMap = await txRepo.getOpeningSummaryByCommodityIds([commodity.id]);
+      return toCommodityDto(updated, openingMap.get(commodity.id));
     });
   }
 
@@ -387,16 +534,16 @@ export class CommoditiesService {
       if (!mov) {
         throw new NotFoundError('Commodity movement not found.');
       }
-      if (mov.type !== 'Adjustment') {
+      if (mov.type !== 'Adjustment' && mov.type !== 'Opening') {
         throw new ConflictError(
-          `Only manual Adjustment movements can be deleted here (type: ${mov.type}). Delete the source Aarat purchase or sale instead.`,
+          `Only manual Adjustment or Opening Stock movements can be deleted here (type: ${mov.type}). Delete the source Aarat purchase or sale instead.`,
         );
       }
 
       const nextAvail = parseDecimal(commodity.availMann).minus(parseDecimal(mov.qtyChangeMann));
       if (nextAvail.lt(0)) {
         throw new ConflictError(
-          `Cannot delete adjustment ${mov.movementNo}: resulting stock for ${commodity.code} would become negative.`,
+          `Cannot delete ${mov.movementNo}: resulting stock for ${commodity.code} would become negative.`,
         );
       }
 
@@ -406,7 +553,8 @@ export class CommoditiesService {
         commodity.avgRatePerMann,
       );
       await txRepo.deleteAdjustmentMovement(mov.id, commodity.id);
-      return toCommodityDto(updated);
+      const openingMap = await txRepo.getOpeningSummaryByCommodityIds([commodity.id]);
+      return toCommodityDto(updated, openingMap.get(commodity.id));
     });
   }
 }

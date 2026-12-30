@@ -1,5 +1,6 @@
 import { ConflictError, NotFoundError, ValidationError } from '../../../core/errors/AppError.js';
 import {
+  calculateWeightedAverageCost,
   compareDecimal,
   parseDecimal,
   toDbMoney,
@@ -19,6 +20,7 @@ import {
   type ProductsRepository,
 } from './products.repository.js';
 import type {
+  AddOpeningStockInput,
   AdjustStockInput,
   CreateProductInput,
   UpdateProductInput,
@@ -32,7 +34,10 @@ import type {
   StoredProduct,
 } from './products.types.js';
 
-export function toProductDto(row: StoredProduct): ProductDto {
+export function toProductDto(
+  row: StoredProduct,
+  opening?: { openingQty: number; openingDate?: string },
+): ProductDto {
   return {
     id: row.id,
     code: row.code,
@@ -42,6 +47,8 @@ export function toProductDto(row: StoredProduct): ProductDto {
     packing: row.packing,
     unit: row.unit,
     availableQty: toQtyNumber(row.availableQty),
+    openingQty: opening?.openingQty ?? 0,
+    ...(opening?.openingDate ? { openingDate: opening.openingDate } : {}),
     minStock: toQtyNumber(row.minStock),
     purchasePrice: toMoneyNumber(row.purchasePrice),
     salePrice: toMoneyNumber(row.salePrice),
@@ -62,7 +69,8 @@ export class ProductsService {
     offset?: number | undefined;
   }): Promise<ProductDto[]> {
     const rows = await this.repo.listProducts(options);
-    return rows.map(toProductDto);
+    const openingMap = await this.repo.getOpeningSummaryByProductIds(rows.map((r) => r.id));
+    return rows.map((r) => toProductDto(r, openingMap.get(r.id)));
   }
 
   async listProductsPaginated(options: {
@@ -75,7 +83,8 @@ export class ProductsService {
     sortBy?: 'default' | 'name-asc' | 'stock-asc' | 'price-desc' | undefined;
   }): Promise<PaginatedResult<ProductDto, ProductListSummary>> {
     const allRows = await this.repo.listProducts();
-    const products = allRows.map(toProductDto);
+    const openingMap = await this.repo.getOpeningSummaryByProductIds(allRows.map((r) => r.id));
+    const products = allRows.map((r) => toProductDto(r, openingMap.get(r.id)));
 
     const getStockStatus = (p: ProductDto) => {
       if (p.availableQty <= 0) return 'Out of Stock';
@@ -125,7 +134,8 @@ export class ProductsService {
     if (!found) {
       throw new NotFoundError('Product not found.');
     }
-    return toProductDto(found);
+    const openingMap = await this.repo.getOpeningSummaryByProductIds([found.id]);
+    return toProductDto(found, openingMap.get(found.id));
   }
 
   async listMovements(options?: {
@@ -200,6 +210,7 @@ export class ProductsService {
     userId: string,
     options?: { allowInitialStock?: boolean },
   ): Promise<ProductDto> {
+    const allowInitial = options?.allowInitialStock ?? true;
     return this.repo.withTransaction(async (txRepo) => {
       const db = txRepo.getDbExecutor();
       const rawCode = input.code?.trim().toUpperCase();
@@ -213,9 +224,9 @@ export class ProductsService {
         throw new ConflictError(`Product code "${code}" already exists.`);
       }
 
-      const initialQtyStr = options?.allowInitialStock
-        ? toDbQty(input.availableQty, 'availableQty')
-        : '0.000';
+      const rawOpening = input.openingQty ?? input.availableQty ?? 0;
+      const initialQtyStr = allowInitial ? toDbQty(rawOpening, 'openingQty') : '0.000';
+      const openingDate = input.openingDate ?? toIsoDate(new Date());
       const created = await txRepo.createProduct({
         code,
         name: input.name,
@@ -236,7 +247,7 @@ export class ProductsService {
           movementNo,
           productId: created.id,
           productCode: created.code,
-          movementDate: toIsoDate(new Date()),
+          movementDate: openingDate,
           referenceNo: created.code,
           type: 'Opening',
           partyOrDescription: 'Opening product inventory balance',
@@ -247,18 +258,22 @@ export class ProductsService {
         });
       }
 
-      return toProductDto(created);
+      return toProductDto(created, {
+        openingQty: toQtyNumber(initialQtyStr),
+        ...(compareDecimal(initialQtyStr, 0) > 0 ? { openingDate } : {}),
+      });
     });
   }
 
-  async updateProduct(input: UpdateProductInput): Promise<ProductDto> {
+  async updateProduct(input: UpdateProductInput, userId?: string): Promise<ProductDto> {
     return this.repo.withTransaction(async (txRepo) => {
+      const db = txRepo.getDbExecutor();
       const existing = await txRepo.findByCodeForUpdate(input.code);
       if (!existing) {
         throw new NotFoundError('Product not found.');
       }
 
-      const updated = await txRepo.updateMetadata(existing.id, {
+      let updated = await txRepo.updateMetadata(existing.id, {
         name: input.name,
         category: input.category,
         brand: input.brand,
@@ -270,7 +285,142 @@ export class ProductsService {
         status: input.status,
       });
 
-      return toProductDto(updated);
+      const existingOpenMovs = await txRepo.findOpeningMovementsByProduct(existing.id);
+      let oldOpeningDec = parseDecimal(0);
+      for (const m of existingOpenMovs) {
+        oldOpeningDec = oldOpeningDec.plus(parseDecimal(m.qtyIn)).minus(parseDecimal(m.qtyOut));
+      }
+
+      let effectiveOpeningQty = toQtyNumber(oldOpeningDec);
+      let effectiveOpeningDate = existingOpenMovs[0]?.movementDate;
+
+      if (input.openingQty !== undefined) {
+        const nextOpeningDec = parseDecimal(input.openingQty, 'openingQty');
+        const nextOpeningStr = toDbQty(nextOpeningDec);
+        const delta = nextOpeningDec.minus(oldOpeningDec);
+        const openingDate = input.openingDate ?? existingOpenMovs[0]?.movementDate ?? toIsoDate(new Date());
+
+        if (!delta.isZero()) {
+          const nextAvailable = parseDecimal(existing.availableQty).plus(delta);
+          if (nextAvailable.lt(0)) {
+            throw new ConflictError(
+              `Cannot reduce opening stock for ${existing.code} to ${nextOpeningStr}: ${existing.availableQty} ${existing.unit} currently available (some units were already sold or issued).`,
+            );
+          }
+          updated = await txRepo.updateStockAndPurchasePrice(
+            existing.id,
+            toDbQty(nextAvailable),
+            updated.purchasePrice,
+          );
+        }
+
+        if (nextOpeningDec.isZero()) {
+          if (existingOpenMovs.length > 0) {
+            await txRepo.deleteOpeningMovementsByProduct(existing.id);
+          }
+          effectiveOpeningQty = 0;
+          effectiveOpeningDate = undefined;
+        } else if (existingOpenMovs.length > 0) {
+          const primary = existingOpenMovs[0]!;
+          for (const extra of existingOpenMovs.slice(1)) {
+            await txRepo.deleteAdjustmentMovement(extra.id, existing.id);
+          }
+          if (
+            !delta.isZero() ||
+            (input.openingDate && input.openingDate !== primary.movementDate)
+          ) {
+            await txRepo.updateMovementById(primary.id, existing.id, {
+              qtyIn: nextOpeningStr,
+              qtyOut: '0.000',
+              movementDate: openingDate,
+            });
+          }
+          effectiveOpeningQty = toQtyNumber(nextOpeningStr);
+          effectiveOpeningDate = openingDate;
+        } else {
+          const movementNo = await nextDocumentSequence(db, 'MOV', { padLength: 4 });
+          await txRepo.createMovement({
+            movementNo,
+            productId: existing.id,
+            productCode: existing.code,
+            movementDate: openingDate,
+            referenceNo: existing.code,
+            type: 'Opening',
+            partyOrDescription: 'Opening product inventory balance',
+            qtyIn: nextOpeningStr,
+            qtyOut: '0.000',
+            balanceAfter: updated.availableQty,
+            createdByUserId: userId ?? 'system',
+          });
+          await txRepo.resequenceMovements(existing.id);
+          effectiveOpeningQty = toQtyNumber(nextOpeningStr);
+          effectiveOpeningDate = openingDate;
+        }
+      }
+
+      return toProductDto(updated, {
+        openingQty: effectiveOpeningQty,
+        ...(effectiveOpeningDate ? { openingDate: effectiveOpeningDate } : {}),
+      });
+    });
+  }
+
+  async recordOpeningStock(
+    code: string,
+    input: AddOpeningStockInput,
+    userId: string,
+  ): Promise<ProductDto> {
+    const qtyDec = parseDecimal(input.qty, 'qty');
+    if (qtyDec.lte(0)) {
+      throw new ValidationError('Opening quantity must be greater than zero.');
+    }
+
+    return this.repo.withTransaction(async (txRepo) => {
+      const db = txRepo.getDbExecutor();
+      const product = await txRepo.findByCodeForUpdate(code);
+      if (!product) {
+        throw new NotFoundError('Product not found.');
+      }
+
+      const nextQtyDec = parseDecimal(product.availableQty, 'availableQty').plus(qtyDec);
+      const nextQtyStr = toDbQty(nextQtyDec);
+
+      let nextPurchasePrice = product.purchasePrice;
+      if (input.unitCost !== undefined && input.unitCost > 0) {
+        nextPurchasePrice = toDbMoney(
+          calculateWeightedAverageCost(
+            product.availableQty,
+            product.purchasePrice,
+            qtyDec,
+            input.unitCost,
+          ),
+        );
+      }
+
+      const updated = await txRepo.updateStockAndPurchasePrice(
+        product.id,
+        nextQtyStr,
+        nextPurchasePrice,
+      );
+
+      const movementNo = await nextDocumentSequence(db, 'MOV', { padLength: 4 });
+      await txRepo.createMovement({
+        movementNo,
+        productId: product.id,
+        productCode: product.code,
+        movementDate: input.date,
+        referenceNo: product.code,
+        type: 'Opening',
+        partyOrDescription: input.notes?.trim() || 'Opening product inventory balance',
+        qtyIn: toDbQty(qtyDec),
+        qtyOut: '0.000',
+        balanceAfter: nextQtyStr,
+        createdByUserId: userId,
+      });
+      await txRepo.resequenceMovements(product.id);
+
+      const openingMap = await txRepo.getOpeningSummaryByProductIds([product.id]);
+      return toProductDto(updated, openingMap.get(product.id));
     });
   }
 
@@ -368,7 +518,7 @@ export class ProductsService {
     movementNo: string,
     input: UpdateStockAdjustmentInput,
   ): Promise<ProductDto> {
-    const newQtyOut = parseDecimal(input.qty, 'qty');
+    const newQty = parseDecimal(input.qty, 'qty');
     return this.repo.withTransaction(async (txRepo) => {
       const product = await txRepo.findByCodeForUpdate(code);
       if (!product) {
@@ -378,17 +528,40 @@ export class ProductsService {
       if (!mov) {
         throw new NotFoundError('Stock movement not found.');
       }
-      if (mov.type !== 'Adjustment') {
+      if (mov.type !== 'Adjustment' && mov.type !== 'Opening') {
         throw new ConflictError(
-          `Only manual Adjustment movements can be edited here (type: ${mov.type}). Edit the source purchase or sale instead.`,
+          `Only manual Adjustment or Opening Stock movements can be edited here (type: ${mov.type}). Edit the source purchase or sale instead.`,
         );
       }
 
+      if (mov.type === 'Opening') {
+        const oldQtyIn = parseDecimal(mov.qtyIn);
+        const nextAvailable = parseDecimal(product.availableQty).minus(oldQtyIn).plus(newQty);
+        if (nextAvailable.lt(0)) {
+          throw new ConflictError(
+            `Insufficient stock for ${product.code}. Reducing opening stock would make stock negative (${toDbQty(nextAvailable)}).`,
+          );
+        }
+        const nextQtyStr = toDbQty(nextAvailable);
+        const updated = await txRepo.updateStockAndPurchasePrice(
+          product.id,
+          nextQtyStr,
+          product.purchasePrice,
+        );
+        await txRepo.updateMovementById(mov.id, product.id, {
+          qtyIn: toDbQty(newQty),
+          qtyOut: '0.000',
+          partyOrDescription: input.reason,
+        });
+        const openingMap = await txRepo.getOpeningSummaryByProductIds([product.id]);
+        return toProductDto(updated, openingMap.get(product.id));
+      }
+
       const oldQtyOut = parseDecimal(mov.qtyOut);
-      const nextAvailable = parseDecimal(product.availableQty).plus(oldQtyOut).minus(newQtyOut);
+      const nextAvailable = parseDecimal(product.availableQty).plus(oldQtyOut).minus(newQty);
       if (nextAvailable.lt(0)) {
         throw new ConflictError(
-          `Insufficient stock for ${product.code}. Available including this adjustment: ${toDbQty(parseDecimal(product.availableQty).plus(oldQtyOut))}, requested: ${toDbQty(newQtyOut)}.`,
+          `Insufficient stock for ${product.code}. Available including this adjustment: ${toDbQty(parseDecimal(product.availableQty).plus(oldQtyOut))}, requested: ${toDbQty(newQty)}.`,
         );
       }
 
@@ -398,7 +571,7 @@ export class ProductsService {
         nextQtyStr,
         product.purchasePrice,
       );
-      await txRepo.updateAdjustmentMovement(mov.id, product.id, toDbQty(newQtyOut), input.reason);
+      await txRepo.updateAdjustmentMovement(mov.id, product.id, toDbQty(newQty), input.reason);
       return toProductDto(updated);
     });
   }
@@ -413,9 +586,9 @@ export class ProductsService {
       if (!mov) {
         throw new NotFoundError('Stock movement not found.');
       }
-      if (mov.type !== 'Adjustment') {
+      if (mov.type !== 'Adjustment' && mov.type !== 'Opening') {
         throw new ConflictError(
-          `Only manual Adjustment movements can be deleted here (type: ${mov.type}). Delete the source purchase or sale instead.`,
+          `Only manual Adjustment or Opening Stock movements can be deleted here (type: ${mov.type}). Delete the source purchase or sale instead.`,
         );
       }
 
@@ -424,7 +597,7 @@ export class ProductsService {
         .minus(parseDecimal(mov.qtyIn));
       if (nextAvailable.lt(0)) {
         throw new ConflictError(
-          `Cannot delete adjustment ${mov.movementNo}: resulting stock for ${product.code} would become negative.`,
+          `Cannot delete ${mov.movementNo}: resulting stock for ${product.code} would become negative.`,
         );
       }
 
@@ -434,7 +607,8 @@ export class ProductsService {
         product.purchasePrice,
       );
       await txRepo.deleteAdjustmentMovement(mov.id, product.id);
-      return toProductDto(updated);
+      const openingMap = await txRepo.getOpeningSummaryByProductIds([product.id]);
+      return toProductDto(updated, openingMap.get(product.id));
     });
   }
 }

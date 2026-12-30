@@ -81,7 +81,20 @@ describe('Domain Zod validation schemas', () => {
         brand: 'Kissan',
         packing: '50 kg Bag',
         unit: 'Bag',
-        availableQty: 10,
+        openingQty: 10,
+        purchasePrice: 5000,
+        salePrice: 5500,
+      }).success,
+    ).toBe(true);
+
+    expect(
+      createProductSchema.safeParse({
+        name: 'New Seed',
+        category: 'Seeds',
+        brand: 'Kissan',
+        packing: '50 kg Bag',
+        unit: 'Bag',
+        openingQty: -5,
         purchasePrice: 5000,
         salePrice: 5500,
       }).success,
@@ -101,7 +114,17 @@ describe('Domain Zod validation schemas', () => {
         variety: 'Super Kernel',
         category: 'Rice / Paddy',
         kgPerMann: 40,
-        availMann: 20,
+        openingMann: 20,
+      }).success,
+    ).toBe(true);
+
+    expect(
+      saveCommoditySchema.safeParse({
+        name: 'Basmati Paddy',
+        variety: 'Super Kernel',
+        category: 'Rice / Paddy',
+        kgPerMann: 40,
+        openingMann: -3,
       }).success,
     ).toBe(false);
 

@@ -7,6 +7,7 @@ import {
   listProductsQuerySchema,
   productCodeParamSchema,
   productMovementParamSchema,
+  type AddOpeningStockInput,
   type AdjustStockInput,
   type CreateProductInput,
   type UpdateProductInput,
@@ -106,8 +107,17 @@ export class ProductsController {
   };
 
   updateProduct = async (req: Request, res: Response): Promise<void> => {
+    const auth = getAuthContext(res);
     const input = req.body as UpdateProductInput;
-    const updated = await this.service.updateProduct(input);
+    const updated = await this.service.updateProduct(input, auth.userId);
+    res.status(200).json(updated);
+  };
+
+  addOpeningStock = async (req: Request, res: Response): Promise<void> => {
+    const auth = getAuthContext(res);
+    const params = getValidatedParams(res, productCodeParamSchema);
+    const input = req.body as AddOpeningStockInput;
+    const updated = await this.service.recordOpeningStock(params.code, input, auth.userId);
     res.status(200).json(updated);
   };
 

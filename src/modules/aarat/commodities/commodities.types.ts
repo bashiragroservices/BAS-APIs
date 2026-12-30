@@ -22,6 +22,8 @@ export interface CommodityDto {
   category: CommodityCategory;
   kgPerMann: number;
   availMann: number;
+  openingMann?: number;
+  openingDate?: string;
   minAlertMann: number;
   avgRatePerMann: number;
   refSaleRatePerMann: number;

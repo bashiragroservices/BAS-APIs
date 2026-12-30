@@ -7,6 +7,7 @@ import {
   commodityMovementParamSchema,
   listCommoditiesQuerySchema,
   listCommodityMovementsQuerySchema,
+  type AddCommodityOpeningStockInput,
   type AdjustCommodityInput,
   type SaveCommodityInput,
   type UpdateCommodityAdjustmentInput,
@@ -106,6 +107,14 @@ export class CommoditiesController {
     const params = getValidatedParams(res, commodityCodeParamSchema);
     const input = req.body as AdjustCommodityInput;
     const updated = await this.service.adjustStock(params.code, input, auth.userId);
+    res.status(200).json(updated);
+  };
+
+  addOpeningStock = async (req: Request, res: Response): Promise<void> => {
+    const auth = getAuthContext(res);
+    const params = getValidatedParams(res, commodityCodeParamSchema);
+    const input = req.body as AddCommodityOpeningStockInput;
+    const updated = await this.service.recordOpeningStock(params.code, input, auth.userId);
     res.status(200).json(updated);
   };
 

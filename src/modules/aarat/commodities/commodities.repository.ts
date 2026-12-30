@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, ilike, or, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, ilike, inArray, or, sql } from 'drizzle-orm';
 import { getDb, withTransaction, type DbExecutor } from '../../../core/database/db.js';
 import {
   aaratCommodities,
@@ -332,6 +332,81 @@ export class DrizzleCommoditiesRepository {
       .update(aaratCommodityMovements)
       .set({ qtyChangeMann, partyOrDescription })
       .where(eq(aaratCommodityMovements.id, movementId));
+    await this.resequenceMovements(commodityId);
+  }
+
+  async findOpeningMovementsByCommodity(
+    commodityId: string,
+  ): Promise<Array<typeof aaratCommodityMovements.$inferSelect>> {
+    return this.db
+      .select()
+      .from(aaratCommodityMovements)
+      .where(
+        and(
+          eq(aaratCommodityMovements.commodityId, commodityId),
+          eq(aaratCommodityMovements.type, 'Opening'),
+        ),
+      )
+      .orderBy(asc(aaratCommodityMovements.createdAt), asc(aaratCommodityMovements.id))
+      .for('update');
+  }
+
+  async getOpeningSummaryByCommodityIds(
+    commodityIds: readonly string[],
+  ): Promise<Map<string, { openingMann: number; openingDate?: string }>> {
+    const map = new Map<string, { openingMann: number; openingDate?: string }>();
+    if (commodityIds.length === 0) return map;
+    const rows = await this.db
+      .select({
+        commodityId: aaratCommodityMovements.commodityId,
+        qtyChangeMann: aaratCommodityMovements.qtyChangeMann,
+        movementDate: aaratCommodityMovements.movementDate,
+      })
+      .from(aaratCommodityMovements)
+      .where(
+        and(
+          inArray(aaratCommodityMovements.commodityId, [...commodityIds]),
+          eq(aaratCommodityMovements.type, 'Opening'),
+        ),
+      )
+      .orderBy(asc(aaratCommodityMovements.createdAt), asc(aaratCommodityMovements.id));
+
+    for (const r of rows) {
+      const prev = map.get(r.commodityId);
+      const val = toMannNumber(r.qtyChangeMann);
+      if (prev) {
+        prev.openingMann = Number((prev.openingMann + val).toFixed(4));
+      } else {
+        map.set(r.commodityId, {
+          openingMann: Number(val.toFixed(4)),
+          openingDate: r.movementDate,
+        });
+      }
+    }
+    return map;
+  }
+
+  async updateMovementById(
+    movementId: string,
+    commodityId: string,
+    fields: { qtyChangeMann?: string; movementDate?: string; partyOrDescription?: string },
+  ): Promise<void> {
+    await this.db
+      .update(aaratCommodityMovements)
+      .set(fields)
+      .where(eq(aaratCommodityMovements.id, movementId));
+    await this.resequenceMovements(commodityId);
+  }
+
+  async deleteOpeningMovementsByCommodity(commodityId: string): Promise<void> {
+    await this.db
+      .delete(aaratCommodityMovements)
+      .where(
+        and(
+          eq(aaratCommodityMovements.commodityId, commodityId),
+          eq(aaratCommodityMovements.type, 'Opening'),
+        ),
+      );
     await this.resequenceMovements(commodityId);
   }
 

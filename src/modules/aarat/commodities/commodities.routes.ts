@@ -4,6 +4,7 @@ import { optionalIdempotency } from '../../../core/middleware/idempotency.js';
 import { validateBody, validateParams, validateQuery } from '../../../core/middleware/validate.js';
 import { CommoditiesController } from './commodities.controller.js';
 import {
+  addCommodityOpeningStockSchema,
   adjustCommoditySchema,
   commodityCodeParamSchema,
   commodityMovementParamSchema,
@@ -38,6 +39,13 @@ export function createAaratCommoditiesRouter(
     validateParams(commodityCodeParamSchema),
     validateQuery(listCommodityMovementsQuerySchema),
     controller.listCommodityMovements,
+  );
+  router.post(
+    '/:code/opening-stock',
+    optionalIdempotency,
+    validateParams(commodityCodeParamSchema),
+    validateBody(addCommodityOpeningStockSchema),
+    controller.addOpeningStock,
   );
   router.post(
     '/:code/adjust',
